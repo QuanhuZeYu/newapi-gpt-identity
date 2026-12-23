@@ -1,0 +1,573 @@
+diff --git a/i18n/keys.go b/i18n/keys.go
+index 3e65aea26e53a90d0676a18b1fbf59f438cadf66..f9a3933fa604d6eef6666682bb3fb5ec702aa3b7 100644
+--- a/i18n/keys.go
++++ b/i18n/keys.go
+@@ -13,6 +13,9 @@ const (
+ 	MsgTokenNotProvided       = "token.not_provided"
+ 	MsgTokenStatusUnavailable = "token.status_unavailable"
+ 
++	MsgDownstreamInvalid     = "auth.downstream_identity_invalid"
++	MsgDownstreamUnavailable = "auth.downstream_identity_unavailable"
++
+ 	MsgAuthClientIPUnresolved     = "auth.client_ip_unresolved"
+ 	MsgAuthTokenIPNotAllowed      = "auth.token_ip_not_allowed"
+ 	MsgAuthTokenGroupForbidden    = "auth.token_group_forbidden"
+diff --git a/i18n/locales/en.yaml b/i18n/locales/en.yaml
+index d3c9e2b54ff3dba9d78cde8364cd4d50747b6813..ecab3d6c30c78e37ef9c8d48f620b25c5c840d0a 100644
+--- a/i18n/locales/en.yaml
++++ b/i18n/locales/en.yaml
+@@ -7,6 +7,8 @@ token.get_info_failed: "Failed to get token info, please try again later"
+ token.invalid: "Invalid token"
+ token.not_provided: "Token not provided"
+ token.status_unavailable: "This token status is unavailable"
++auth.downstream_identity_invalid: "Downstream identity verification failed"
++auth.downstream_identity_unavailable: "Downstream identity verification is temporarily unavailable"
+ auth.client_ip_unresolved: "Unable to resolve the client IP address"
+ auth.token_ip_not_allowed: "Your IP address is not on this token's allowlist"
+ auth.token_group_forbidden: "No permission to access group {{.Group}}"
+diff --git a/i18n/locales/zh-CN.yaml b/i18n/locales/zh-CN.yaml
+index 037edea6f4496fb2d50c6cec9ebd218d2bfa8408..739deb57659beba4fd9e0f3bb4dc47cd8af60518 100644
+--- a/i18n/locales/zh-CN.yaml
++++ b/i18n/locales/zh-CN.yaml
+@@ -8,6 +8,8 @@ token.get_info_failed: "获取令牌信息失败，请稍后重试"
+ token.invalid: "无效的令牌"
+ token.not_provided: "未提供令牌"
+ token.status_unavailable: "该令牌状态不可用"
++auth.downstream_identity_invalid: "下游身份核验未通过"
++auth.downstream_identity_unavailable: "下游身份核验暂时不可用"
+ auth.client_ip_unresolved: "无法解析客户端 IP 地址"
+ auth.token_ip_not_allowed: "您的 IP 不在令牌允许访问的列表中"
+ auth.token_group_forbidden: "无权访问 {{.Group}} 分组"
+diff --git a/i18n/locales/zh-TW.yaml b/i18n/locales/zh-TW.yaml
+index 43c7f3efa8cfa651e390de59a80ba8faadcc999e..7da793b680552cabefdc8ca43067468865543d8c 100644
+--- a/i18n/locales/zh-TW.yaml
++++ b/i18n/locales/zh-TW.yaml
+@@ -8,6 +8,8 @@ token.get_info_failed: "獲取令牌資訊失敗，請稍後重試"
+ token.invalid: "無效的令牌"
+ token.not_provided: "未提供令牌"
+ token.status_unavailable: "該令牌狀態不可用"
++auth.downstream_identity_invalid: "下游身分驗證未通過"
++auth.downstream_identity_unavailable: "下游身分驗證暫時無法使用"
+ auth.client_ip_unresolved: "無法解析用戶端 IP 位址"
+ auth.token_ip_not_allowed: "您的 IP 不在令牌允許存取的清單中"
+ auth.token_group_forbidden: "無權存取 {{.Group}} 分組"
+diff --git a/main.go b/main.go
+index 87b81fe4dc1705fbc9a17bec6371a01e2fa75c60..09fde397fbe16c76697eb99db2ee5a80c38f60cf 100644
+--- a/main.go
++++ b/main.go
+@@ -233,6 +233,7 @@ func main() {
+ 	server.Use(middleware.Version())
+ 	server.Use(middleware.I18n())
+ 	middleware.SetUpLogger(server)
++	server.Use(middleware.DownstreamIdentityBoundary)
+ 	InjectUmamiAnalytics()
+ 	InjectGoogleAnalytics()
+ 
+@@ -516,6 +517,9 @@ func InitResources() error {
+ 	if err != nil {
+ 		return err
+ 	}
++	if err = service.InitDownstreamIdentity(); err != nil {
++		return err
++	}
+ 
+ 	perfmetrics.Init()
+ 
+diff --git a/middleware/auth.go b/middleware/auth.go
+index e63b255168d9651ddab0b5e0675d36ff918eaadf..7c40d30f07b38fac044a37113b23df7cfeab1d54 100644
+--- a/middleware/auth.go
++++ b/middleware/auth.go
+@@ -653,10 +653,31 @@ func TokenAuth() func(c *gin.Context) {
+ 		if err != nil {
+ 			return
+ 		}
++		if err = service.VerifyDownstreamIdentity(c, token); err != nil {
++			if errors.Is(err, service.ErrDownstreamUnavailable) {
++				abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDownstreamUnavailable), types.ErrorCode("downstream_identity_unavailable"))
++				return
++			}
++			rejectDownstreamIdentity(c)
++			return
++		}
+ 		c.Next()
+ 	}
+ }
+ 
++// 在所有路由前移除保留头，避免经其他认证入口或任意透传规则发往第三方。
++func DownstreamIdentityBoundary(c *gin.Context) {
++	if err := service.CaptureDownstreamIdentity(c); err != nil {
++		rejectDownstreamIdentity(c)
++		return
++	}
++	c.Next()
++}
++
++func rejectDownstreamIdentity(c *gin.Context) {
++	abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDownstreamInvalid), types.ErrorCode("downstream_identity_invalid"))
++}
++
+ func applyWebSocketSubprotocolAuthorization(header http.Header) bool {
+ 	key, ok := apiKeyFromWebSocketSubprotocol(strings.Join(header.Values("Sec-WebSocket-Protocol"), ","))
+ 	if !ok {
+diff --git a/relay/channel/api_request.go b/relay/channel/api_request.go
+index 0780e51ec06b5c562a7657fe77808e635b8caabd..795b13580c8765febfb9ba725844f2acf5e85f9f 100644
+--- a/relay/channel/api_request.go
++++ b/relay/channel/api_request.go
+@@ -90,9 +90,10 @@ var passthroughSkipHeaderNamesLower = map[string]struct{}{
+ 	"accept-encoding": {},
+ 
+ 	// Do not passthrough credentials by wildcard/regex.
+-	"authorization":  {},
+-	"x-api-key":      {},
+-	"x-goog-api-key": {},
++	"authorization":     {},
++	"x-api-key":         {},
++	"x-goog-api-key":    {},
++	"x-newapi-identity": {},
+ 
+ 	// WebSocket handshake headers are generated by the client/dialer.
+ 	"sec-websocket-key":        {},
+@@ -167,6 +168,9 @@ func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey str
+ 		if c == nil || c.Request == nil {
+ 			return "", false, fmt.Errorf("missing request context for client_header placeholder")
+ 		}
++		if strings.EqualFold(name, "X-Newapi-Identity") {
++			return "", false, nil
++		}
+ 		clientHeaderValue := c.Request.Header.Get(name)
+ 		if strings.TrimSpace(clientHeaderValue) == "" {
+ 			return "", false, nil
+diff --git a/service/downstream_identity.go b/service/downstream_identity.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..88bc545dc65c56be5a32e681eb1a006831bb8f88
+--- /dev/null
++++ b/service/downstream_identity.go
+@@ -0,0 +1,206 @@
++package service
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"net/http"
++	"os"
++	"regexp"
++	"runtime"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/gin-gonic/gin"
++	"github.com/google/uuid"
++)
++
++const (
++	downstreamHeader   = "X-Newapi-Identity"
++	downstreamIncoming = "relay.incomingDownstreamIdentity"
++	downstreamContext  = "relay.verifiedDownstreamIdentity"
++	downstreamDomain   = "newapi-gpt-identity\nPOST\n"
++)
++
++// 只保存经验证的匿名编号。签名材料和身份头不进入日志、账单或下一级渠道。
++type DownstreamIdentity struct {
++	Site    string `json:"site"`
++	Subject string `json:"subject"`
++	Token   string `json:"token"`
++}
++
++type downstreamSite struct {
++	Site          string `json:"site"`
++	UserID        int    `json:"user_id"`
++	TokenIDs      []int  `json:"token_ids"`
++	AllowUnsigned bool   `json:"allow_unsigned"`
++	SigningKey    string `json:"signing_key"`
++}
++
++var (
++	downstreamSites          map[int]*downstreamSite
++	downstreamSiteName       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
++	downstreamHex            = regexp.MustCompile(`^[0-9a-f]{64}$`)
++	ErrDownstreamUnavailable = errors.New("下游身份核验暂时不可用")
++	errDownstreamInvalid     = errors.New("下游身份核验未通过")
++)
++
++// 只在进程启动时读取。专用令牌由站长在受限文件中明确指定，未启用时无新增依赖。
++func InitDownstreamIdentity() error {
++	filename := os.Getenv("NEW_API_DOWNSTREAM_IDENTITY_FILE")
++	if filename == "" {
++		return nil
++	}
++	if !common.RedisEnabled || common.RDB == nil {
++		return errors.New("启用下游身份核验需要共享 Redis 以防止重复使用签名")
++	}
++	info, err := os.Stat(filename)
++	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
++		return errors.New("下游身份配置文件不可用或超过 1 MiB")
++	}
++	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
++		return errors.New("下游身份配置文件只允许属主访问")
++	}
++	raw, err := os.ReadFile(filename)
++	if err != nil {
++		return errors.New("无法读取下游身份配置文件")
++	}
++	var sites []downstreamSite
++	if common.Unmarshal(raw, &sites) != nil || len(sites) == 0 {
++		return errors.New("下游身份配置必须是非空站点数组")
++	}
++	byToken := make(map[int]*downstreamSite)
++	names := make(map[string]bool)
++	keys := make(map[string]bool)
++	for i := range sites {
++		site := &sites[i]
++		if !downstreamSiteName.MatchString(site.Site) || !downstreamHex.MatchString(site.SigningKey) ||
++			site.UserID <= 0 || len(site.TokenIDs) == 0 || names[site.Site] || keys[site.SigningKey] {
++			return fmt.Errorf("下游站点第 %d 项无效，站名和签名密钥须独立", i+1)
++		}
++		names[site.Site] = true
++		keys[site.SigningKey] = true
++		for _, id := range site.TokenIDs {
++			if id <= 0 || byToken[id] != nil {
++				return fmt.Errorf("下游站点第 %d 项的令牌编号无效或重复", i+1)
++			}
++			byToken[id] = site
++		}
++	}
++	downstreamSites = byToken
++	return nil
++}
++
++func downstreamPathMatches(signed, actual string) bool {
++	switch signed {
++	case "/v1/chat/completions":
++		// 官方网关允许在签名之后将 Chat 转成 Responses。
++		return actual == signed || actual == "/v1/responses"
++	case "/v1/completions", "/v1/responses", "/v1/responses/compact", "/v1/images/generations", "/v1/images/edits":
++		return actual == signed
++	}
++	return false
++}
++
++// 在路由和渠道处理前取走保留头。空值、重复值和不支持的路由均不能作为无头请求处理。
++func CaptureDownstreamIdentity(c *gin.Context) error {
++	req := c.Request
++	var value string
++	for name, values := range req.Header {
++		if !strings.EqualFold(name, downstreamHeader) {
++			continue
++		}
++		delete(req.Header, name)
++		if value != "" || len(values) != 1 || values[0] == "" || len(values[0]) > 384 {
++			return errDownstreamInvalid
++		}
++		value = values[0]
++	}
++	for name := range req.Trailer {
++		if strings.EqualFold(name, downstreamHeader) {
++			return errDownstreamInvalid
++		}
++	}
++	if value == "" {
++		return nil
++	}
++	path := req.URL.EscapedPath()
++	if req.Method != http.MethodPost || !downstreamPathMatches(path, path) {
++		return errDownstreamInvalid
++	}
++	c.Set(downstreamIncoming, value)
++	return nil
++}
++
++// 只用上游已认证的令牌选择站点。兼容模式仅允许完全未提交身份头的请求。
++func VerifyDownstreamIdentity(c *gin.Context, token *model.Token) error {
++	req := c.Request
++	value := c.GetString(downstreamIncoming)
++	if value != "" {
++		c.Set(downstreamIncoming, nil)
++	}
++	site := downstreamSites[token.Id]
++	if site == nil {
++		if value != "" {
++			return errDownstreamInvalid
++		}
++		return nil
++	}
++	if token.UserId != site.UserID {
++		return errDownstreamInvalid
++	}
++	if value == "" {
++		// 保留官方的只读模型发现，正常转发和渠道测试仍走原令牌的权限、额度及计费。
++		if site.AllowUnsigned || req.Method == http.MethodGet && (c.FullPath() == "/v1/models" || c.FullPath() == "/v1/models/:model") {
++			return nil
++		}
++		return errDownstreamInvalid
++	}
++	claims, signature, ok := strings.Cut(value, "#")
++	if !ok || !downstreamHex.MatchString(signature) {
++		return errDownstreamInvalid
++	}
++	mac := hmac.New(sha256.New, []byte(site.SigningKey))
++	mac.Write([]byte(downstreamDomain + claims))
++	expected := hex.EncodeToString(mac.Sum(nil))
++	if !hmac.Equal([]byte(signature), []byte(expected)) {
++		return errDownstreamInvalid
++	}
++	fields := strings.Split(claims, ".")
++	if len(fields) != 7 || fields[0] != "v1" || fields[1] != site.Site ||
++		!downstreamHex.MatchString(fields[2]) || !downstreamHex.MatchString(fields[3]) ||
++		req.Method != http.MethodPost || !downstreamPathMatches(fields[6], req.URL.EscapedPath()) {
++		return errDownstreamInvalid
++	}
++	issued, err := strconv.ParseInt(fields[4], 10, 64)
++	now := time.Now().Unix()
++	if err != nil || strconv.FormatInt(issued, 10) != fields[4] || issued < now-60 || issued > now+15 {
++		return errDownstreamInvalid
++	}
++	nonce, err := uuid.Parse(fields[5])
++	if err != nil || nonce.Version() != 4 || nonce.Variant() != uuid.RFC4122 || nonce.String() != fields[5] {
++		return errDownstreamInvalid
++	}
++	// 原子占用覆盖整个有效窗口和时钟偏差。多进程切换或 Redis 故障均不降级。
++	if !common.RedisEnabled || common.RDB == nil {
++		return ErrDownstreamUnavailable
++	}
++	ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
++	defer cancel()
++	unique := "newapi:identity:v1:" + site.Site + ":" + fields[5]
++	fresh, err := common.RDB.SetNX(ctx, unique, "1", 90*time.Second).Result()
++	if err != nil {
++		return ErrDownstreamUnavailable
++	}
++	if !fresh {
++		return errDownstreamInvalid
++	}
++	c.Set(downstreamContext, DownstreamIdentity{Site: site.Site, Subject: fields[2], Token: fields[3]})
++	return nil
++}
+diff --git a/service/http.go b/service/http.go
+index 50cd9830825f2295812b87dd03b2667984485811..7daa597513af1efc259f53166e8865b33e0feaac 100644
+--- a/service/http.go
++++ b/service/http.go
+@@ -29,7 +29,7 @@ func CloseResponseBodyGracefully(httpResponse *http.Response) {
+ // ID). When the upstream header is X-Oneapi-Request-Id, the value is captured
+ // into the Gin context for later logging.
+ func ShouldCopyUpstreamHeader(c *gin.Context, k string, v []string) bool {
+-	if strings.EqualFold(k, "Content-Length") {
++	if strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, downstreamHeader) {
+ 		return false
+ 	}
+ 	if strings.EqualFold(k, common.RequestIdKey) {
+diff --git a/service/log_info_generate.go b/service/log_info_generate.go
+index e338b0f7eefad8d965872caa5f7826aec68e43bb..c0066eca73170837643128a169e3cd7979ed134f 100644
+--- a/service/log_info_generate.go
++++ b/service/log_info_generate.go
+@@ -72,6 +72,11 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
+ 		return
+ 	}
+ 	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
++	if value, ok := ctx.Get(downstreamContext); ok {
++		if identity, verified := value.(DownstreamIdentity); verified {
++			other.SetRoot("downstream", identity)
++		}
++	}
+ 	if relayInfo != nil {
+ 		if billingModel := relayInfo.GetBillingModelName(); billingModel != "" && billingModel != relayInfo.OriginModelName {
+ 			other.SetAdmin("billing_model", billingModel)
+diff --git a/web/src/features/usage-logs/components/dialogs/details-dialog.tsx b/web/src/features/usage-logs/components/dialogs/details-dialog.tsx
+index ef7c488581597f74d0e94cdc82513862d9ba9164..728a2b2c032badfecfbbcc5e68d8df676b9f2867 100644
+--- a/web/src/features/usage-logs/components/dialogs/details-dialog.tsx
++++ b/web/src/features/usage-logs/components/dialogs/details-dialog.tsx
+@@ -990,6 +990,25 @@ export function DetailsDialog(props: DetailsDialogProps) {
+ 
+         {props.isRoot && other?.root_info ? (
+           <DetailSection label={t('Root Diagnostics')}>
++            {other.root_info.downstream ? (
++              <>
++                <DetailRow
++                  label={t('Downstream site')}
++                  value={other.root_info.downstream.site}
++                  mono
++                />
++                <DetailRow
++                  label={t('Anonymous user ID')}
++                  value={other.root_info.downstream.subject}
++                  mono
++                />
++                <DetailRow
++                  label={t('Anonymous token ID')}
++                  value={other.root_info.downstream.token}
++                  mono
++                />
++              </>
++            ) : null}
+             {other.root_info.task_plugin ? (
+               <>
+                 <DetailRow
+diff --git a/web/src/features/usage-logs/types.ts b/web/src/features/usage-logs/types.ts
+index c5d8386ed689c3477199ff880bdb5ce8b072b850..feac0672089279366dc328f95b568d18e884dea4 100644
+--- a/web/src/features/usage-logs/types.ts
++++ b/web/src/features/usage-logs/types.ts
+@@ -237,6 +237,11 @@ export interface LogOtherData {
+   root_info?: {
+     task_plugin?: TaskPluginRuntimeInfo
+     upstream_task_id?: string
++    downstream?: {
++      site: string
++      subject: string
++      token: string
++    }
+     node_name?: string
+   }
+   // Structured log content: English source keys plus params, rendered in the
+diff --git a/web/src/i18n/locales/en.json b/web/src/i18n/locales/en.json
+index 5ea5eac98ad762d6a40f96557ad0dec93e33938d..10765f35f2d0e06026ce124cd460baa8387741e5 100644
+--- a/web/src/i18n/locales/en.json
++++ b/web/src/i18n/locales/en.json
+@@ -593,6 +593,8 @@
+     "Announcements": "Announcements",
+     "Announcements cannot exceed 100 entries": "Announcements cannot exceed 100 entries",
+     "Announcements saved successfully": "Announcements saved successfully",
++    "Anonymous token ID": "Anonymous token ID",
++    "Anonymous user ID": "Anonymous user ID",
+     "Another log export is running. Try again after it finishes.": "Another log export is running. Try again after it finishes.",
+     "Answer": "Answer",
+     "Answer from the model": "Answer from the model",
+@@ -2163,6 +2165,7 @@
+     "Downgrade to pre-purchase group": "Downgrade to pre-purchase group",
+     "Downgrade to this group after the subscription expires": "Downgrade to this group after the subscription expires",
+     "Download": "Download",
++    "Downstream site": "Downstream site",
+     "Drag {{group}} to reorder": "Drag {{group}} to reorder",
+     "Drag mode": "Drag mode",
+     "Drag mode help": "Drag mode help",
+diff --git a/web/src/i18n/locales/fr.json b/web/src/i18n/locales/fr.json
+index a103479c6dd8ef9c05682aaa786745198ab4dccb..947f70634022dfa51870593f4244fcdaa6fb56b9 100644
+--- a/web/src/i18n/locales/fr.json
++++ b/web/src/i18n/locales/fr.json
+@@ -593,6 +593,8 @@
+     "Announcements": "Annonces",
+     "Announcements cannot exceed 100 entries": "Les annonces ne peuvent pas dépasser 100 entrées",
+     "Announcements saved successfully": "Annonces enregistrées avec succès",
++    "Anonymous token ID": "ID de jeton anonyme",
++    "Anonymous user ID": "ID utilisateur anonyme",
+     "Another log export is running. Try again after it finishes.": "Une autre exportation de journaux est en cours. Réessayez quand elle sera terminée.",
+     "Answer": "Réponse",
+     "Answer from the model": "Réponse du modèle",
+@@ -2163,6 +2165,7 @@
+     "Downgrade to pre-purchase group": "Rétrograder vers le groupe d'avant l'achat",
+     "Downgrade to this group after the subscription expires": "Rétrograder vers ce groupe après l'expiration de l'abonnement",
+     "Download": "Télécharger",
++    "Downstream site": "Site en aval",
+     "Drag {{group}} to reorder": "Faites glisser {{group}} pour réorganiser",
+     "Drag mode": "Mode glisser-déposer",
+     "Drag mode help": "Aide au déplacement",
+diff --git a/web/src/i18n/locales/ja.json b/web/src/i18n/locales/ja.json
+index 3bc91be504d6ef3d2aa1a6ae1fce06dfc339b9ae..cda4aa002edbf98cbeeacba6d40909463c3eff60 100644
+--- a/web/src/i18n/locales/ja.json
++++ b/web/src/i18n/locales/ja.json
+@@ -593,6 +593,8 @@
+     "Announcements": "お知らせ",
+     "Announcements cannot exceed 100 entries": "お知らせは 100 件までです",
+     "Announcements saved successfully": "お知らせが正常に保存されました",
++    "Anonymous token ID": "匿名トークン ID",
++    "Anonymous user ID": "匿名ユーザー ID",
+     "Another log export is running. Try again after it finishes.": "別のログのエクスポートが実行中です。完了してからもう一度お試しください。",
+     "Answer": "回答",
+     "Answer from the model": "モデルの回答",
+@@ -2163,6 +2165,7 @@
+     "Downgrade to pre-purchase group": "購入前のグループにダウングレード",
+     "Downgrade to this group after the subscription expires": "サブスクリプションの有効期限が切れた後、このグループにダウングレードします",
+     "Download": "ダウンロード",
++    "Downstream site": "下流サイト",
+     "Drag {{group}} to reorder": "{{group}} をドラッグして並べ替え",
+     "Drag mode": "ドラッグモード",
+     "Drag mode help": "ドラッグモードの使い方",
+diff --git a/web/src/i18n/locales/ru.json b/web/src/i18n/locales/ru.json
+index 408667c2261655244939ff9f49faf87dd7dc7b13..cf3371664186b05ba36e026868c6d6923b1a251f 100644
+--- a/web/src/i18n/locales/ru.json
++++ b/web/src/i18n/locales/ru.json
+@@ -593,6 +593,8 @@
+     "Announcements": "Объявления",
+     "Announcements cannot exceed 100 entries": "Объявлений не может быть больше 100",
+     "Announcements saved successfully": "Объявления успешно сохранены",
++    "Anonymous token ID": "Анонимный ID токена",
++    "Anonymous user ID": "Анонимный ID пользователя",
+     "Another log export is running. Try again after it finishes.": "Уже выполняется другой экспорт журналов. Повторите попытку после его завершения.",
+     "Answer": "Ответ",
+     "Answer from the model": "Ответ модели",
+@@ -2163,6 +2165,7 @@
+     "Downgrade to pre-purchase group": "Понизить до группы до покупки",
+     "Downgrade to this group after the subscription expires": "Понизить до этой группы после истечения подписки",
+     "Download": "Скачать",
++    "Downstream site": "Сайт клиента",
+     "Drag {{group}} to reorder": "Перетащите {{group}}, чтобы изменить порядок",
+     "Drag mode": "Режим перетаскивания",
+     "Drag mode help": "Справка по перетаскиванию",
+diff --git a/web/src/i18n/locales/vi.json b/web/src/i18n/locales/vi.json
+index e290832ec41483fb3587fe8f0661fb5278214605..f3b563018297775e1b375d10ef9ed296a60eab49 100644
+--- a/web/src/i18n/locales/vi.json
++++ b/web/src/i18n/locales/vi.json
+@@ -593,6 +593,8 @@
+     "Announcements": "Thông báo",
+     "Announcements cannot exceed 100 entries": "Thông báo không được vượt quá 100 mục",
+     "Announcements saved successfully": "Đã lưu thông báo thành công",
++    "Anonymous token ID": "ID token ẩn danh",
++    "Anonymous user ID": "ID người dùng ẩn danh",
+     "Another log export is running. Try again after it finishes.": "Đang có một lượt xuất nhật ký khác. Hãy thử lại sau khi lượt đó hoàn tất.",
+     "Answer": "Trả lời",
+     "Answer from the model": "Câu trả lời của mô hình",
+@@ -2163,6 +2165,7 @@
+     "Downgrade to pre-purchase group": "Hạ xuống nhóm trước khi mua",
+     "Downgrade to this group after the subscription expires": "Hạ xuống nhóm này sau khi đăng ký hết hạn",
+     "Download": "Tải xuống",
++    "Downstream site": "Trang hạ nguồn",
+     "Drag {{group}} to reorder": "Kéo {{group}} để sắp xếp lại",
+     "Drag mode": "Chế độ kéo thả",
+     "Drag mode help": "Hướng dẫn chế độ kéo thả",
+diff --git a/web/src/i18n/locales/zh-TW.json b/web/src/i18n/locales/zh-TW.json
+index 2b200c7aee62067501929206e763d55a263bc91f..1223e404d98035a0006ea177cb74103a5241fc8a 100644
+--- a/web/src/i18n/locales/zh-TW.json
++++ b/web/src/i18n/locales/zh-TW.json
+@@ -593,6 +593,8 @@
+     "Announcements": "公告",
+     "Announcements cannot exceed 100 entries": "系統公告數量不能超過 100 個",
+     "Announcements saved successfully": "公告儲存成功",
++    "Anonymous token ID": "匿名權杖 ID",
++    "Anonymous user ID": "匿名使用者 ID",
+     "Another log export is running. Try again after it finishes.": "已有一個日誌匯出正在進行，請等它完成後再試。",
+     "Answer": "答案",
+     "Answer from the model": "模型的回覆",
+@@ -2163,6 +2165,7 @@
+     "Downgrade to pre-purchase group": "降級到購買前分組",
+     "Downgrade to this group after the subscription expires": "訂閱過期後降級到該分組",
+     "Download": "下載",
++    "Downstream site": "下游站點",
+     "Drag {{group}} to reorder": "拖曳 {{group}} 以重新排序",
+     "Drag mode": "拖曳模式",
+     "Drag mode help": "拖曳模式說明",
+diff --git a/web/src/i18n/locales/zh.json b/web/src/i18n/locales/zh.json
+index c3c41f51011c2ba4d48d14a00afc577db1adf384..5b0134b5d35b60c5c5fc0afce5ee3e3aba8d79a4 100644
+--- a/web/src/i18n/locales/zh.json
++++ b/web/src/i18n/locales/zh.json
+@@ -593,6 +593,8 @@
+     "Announcements": "公告",
+     "Announcements cannot exceed 100 entries": "系统公告数量不能超过100个",
+     "Announcements saved successfully": "公告保存成功",
++    "Anonymous token ID": "匿名令牌 ID",
++    "Anonymous user ID": "匿名用户 ID",
+     "Another log export is running. Try again after it finishes.": "已有一个日志导出正在进行，请等它完成后再试。",
+     "Answer": "答案",
+     "Answer from the model": "模型的回复",
+@@ -2163,6 +2165,7 @@
+     "Downgrade to pre-purchase group": "降级到购买前分组",
+     "Downgrade to this group after the subscription expires": "订阅过期后降级到该分组",
+     "Download": "下载",
++    "Downstream site": "下游站点",
+     "Drag {{group}} to reorder": "拖动 {{group}} 以重新排序",
+     "Drag mode": "拖拽模式",
+     "Drag mode help": "拖拽模式帮助",
