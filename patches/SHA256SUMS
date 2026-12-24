@@ -1,2 +1,3 @@
-5d1877c49378f3d6d6c6224ed403c91025cd1b4936fae99527ecda3f574ee102  patches/downstream-main-b373c5fee.patch
-a983001b25b45cb02510399219fd421893ad67f00ef9572ee970fa26fff834d5  patches/downstream-v1.0.0-rc.53.patch
+b151418b1939ce318261054fb6e86d21b1659a7fccfe0fc0c645ef27c954805d  patches/downstream-main-b373c5fee.patch
+9b6739d7e3b1761b74c759c972bfd9bf1a343f677d844e65b5773331500f1c8d  patches/downstream-v1.0.0-rc.53.patch
+e1778348b3075b6219b29d8e978b450af9849c0f883516968ac31562650a1a3e  patches/newapi-v2-channel-check.patch

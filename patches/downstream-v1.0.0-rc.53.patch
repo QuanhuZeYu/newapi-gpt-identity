@@ -399,10 +399,10 @@ index 0780e51ec06b5c562a7657fe77808e635b8caabd..bfdd3c4ee13d90bccb8c14df874750c4
  		}
 diff --git a/relay/channel/newapi/identity.go b/relay/channel/newapi/identity.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..f832f349bd8564551ec9a6d0974d1b974b31b702
+index 0000000000000000000000000000000000000000..5f44930642b7aa698dde4923db42074426034cda
 --- /dev/null
 +++ b/relay/channel/newapi/identity.go
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,66 @@
 +package newapi
 +
 +import (
@@ -430,7 +430,14 @@ index 0000000000000000000000000000000000000000..f832f349bd8564551ec9a6d0974d1b97
 +			delete(header, name)
 +		}
 +	}
-+	if method != http.MethodPost || info.IsChannelTest || info.IsPlayground || info.UserId <= 0 || info.TokenId <= 0 {
++	if method != http.MethodPost || info.IsPlayground {
++		return nil
++	}
++	userID, tokenID := info.UserId, info.TokenId
++	if info.IsChannelTest {
++		// 仅服务端内置检测使用保留身份，仍走正常签名和上游鉴权，不改计费上下文。
++		userID, tokenID = 0, 0
++	} else if userID <= 0 || tokenID <= 0 {
 +		return nil
 +	}
 +	settings := info.ChannelSetting
@@ -455,7 +462,7 @@ index 0000000000000000000000000000000000000000..f832f349bd8564551ec9a6d0974d1b97
 +	if err != nil {
 +		return err
 +	}
-+	value, err := credential.Sign(info.UserId, info.TokenId, path)
++	value, err := credential.Sign(userID, tokenID, path)
 +	if err != nil {
 +		return err
 +	}

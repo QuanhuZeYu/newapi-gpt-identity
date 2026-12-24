@@ -1,0 +1,29 @@
+diff --git a/relay/channel/newapi/identity.go b/relay/channel/newapi/identity.go
+index f832f349bd8564551ec9a6d0974d1b974b31b702..5f44930642b7aa698dde4923db42074426034cda 100644
+--- a/relay/channel/newapi/identity.go
++++ b/relay/channel/newapi/identity.go
+@@ -25,7 +25,14 @@ func (*Adaptor) SignUpstreamRequest(_ *gin.Context, info *relaycommon.RelayInfo,
+ 			delete(header, name)
+ 		}
+ 	}
+-	if method != http.MethodPost || info.IsChannelTest || info.IsPlayground || info.UserId <= 0 || info.TokenId <= 0 {
++	if method != http.MethodPost || info.IsPlayground {
++		return nil
++	}
++	userID, tokenID := info.UserId, info.TokenId
++	if info.IsChannelTest {
++		// 仅服务端内置检测使用保留身份，仍走正常签名和上游鉴权，不改计费上下文。
++		userID, tokenID = 0, 0
++	} else if userID <= 0 || tokenID <= 0 {
+ 		return nil
+ 	}
+ 	settings := info.ChannelSetting
+@@ -50,7 +57,7 @@ func (*Adaptor) SignUpstreamRequest(_ *gin.Context, info *relaycommon.RelayInfo,
+ 	if err != nil {
+ 		return err
+ 	}
+-	value, err := credential.Sign(info.UserId, info.TokenId, path)
++	value, err := credential.Sign(userID, tokenID, path)
+ 	if err != nil {
+ 		return err
+ 	}
