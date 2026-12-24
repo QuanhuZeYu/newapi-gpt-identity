@@ -1,0 +1,1503 @@
+diff --git a/controller/channel.go b/controller/channel.go
+index 5938cf572ccaaad1e59570ae82f33aad7545c24f..7343cb661ecb7340c80fcd7f089009140efb64c3 100644
+--- a/controller/channel.go
++++ b/controller/channel.go
+@@ -71,6 +71,7 @@ func parseStatusFilter(statusParam string) int {
+ }
+ 
+ func clearChannelInfo(channel *model.Channel) {
++	projectGPTIdentity(channel, false)
+ 	channel.OtherInfo = common.PublicErrorFieldsJSON(channel.OtherInfo)
+ 	channel.BalanceDetail = channel.GetBalanceDetail()
+ 	if channel.ChannelInfo.IsMultiKey {
+@@ -779,6 +780,7 @@ func RefreshCodexChannelCredential(c *gin.Context) {
+ }
+ 
+ type AddChannelRequest struct {
++	GPTIdentityCode           string                `json:"gpt_identity_code,omitempty"`
+ 	Mode                      string                `json:"mode"`
+ 	MultiKeyMode              constant.MultiKeyMode `json:"multi_key_mode"`
+ 	BatchAddSetKeyPrefix2Name bool                  `json:"batch_add_set_key_prefix_2_name"`
+@@ -847,6 +849,10 @@ func AddChannel(c *gin.Context) {
+ 		common.ApiError(c, err)
+ 		return
+ 	}
++	if err := configureGPTIdentity(addChannelRequest.Channel, nil, addChannelRequest.GPTIdentityCode, addChannelRequest.Mode == "batch"); err != nil {
++		common.ApiError(c, err)
++		return
++	}
+ 	if err := checkPluginChannelKeys(c, addChannelRequest.Channel, addChannelRequest.Channel.Key, ""); err != nil {
+ 		common.ApiError(c, err)
+ 		return
+@@ -1203,8 +1209,9 @@ func DeleteChannelBatch(c *gin.Context) {
+ 
+ type PatchChannel struct {
+ 	model.Channel
+-	MultiKeyMode *string `json:"multi_key_mode"`
+-	KeyMode      *string `json:"key_mode"` // 多key模式下密钥覆盖或者追加
++	GPTIdentityCode string  `json:"gpt_identity_code,omitempty"`
++	MultiKeyMode    *string `json:"multi_key_mode"`
++	KeyMode         *string `json:"key_mode"` // 多key模式下密钥覆盖或者追加
+ }
+ 
+ type ChannelStatusRequest struct {
+@@ -1290,6 +1297,13 @@ func UpdateChannel(c *gin.Context) {
+ 		return
+ 	}
+ 
++	if err := configureGPTIdentity(&channel.Channel, originChannel, channel.GPTIdentityCode, false); err != nil {
++		common.ApiError(c, err)
++		return
++	}
++	identityKeyChanged := channel.GPTIdentityCode != ""
++	channel.GPTIdentityCode = ""
++
+ 	// If the request explicitly specifies a new MultiKeyMode, apply it on top of the original info.
+ 	if channel.MultiKeyMode != nil && *channel.MultiKeyMode != "" {
+ 		channel.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
+@@ -1470,6 +1484,9 @@ func UpdateChannel(c *gin.Context) {
+ 	if keyChanged {
+ 		changedFields = append(changedFields, "key")
+ 	}
++	if identityKeyChanged || (channel.Setting != nil && channel.GetSetting().GPTIdentityEnabled != originChannel.GetSetting().GPTIdentityEnabled) {
++		changedFields = append(changedFields, "gpt_identity")
++	}
+ 	updateAudit := map[string]any{
+ 		"id":             channel.Id,
+ 		"name":           channel.Name,
+@@ -1857,6 +1874,7 @@ func CopyChannel(c *gin.Context) {
+ 		clone.UsedQuota = 0
+ 	}
+ 	service.DropPluginCredentials(&clone)
++	projectGPTIdentity(&clone, true)
+ 
+ 	if err := clone.ValidateSettings(); err != nil {
+ 		common.SysError(common.LogText("failed to validate cloned channel: %s", err.Error()))
+diff --git a/controller/channel_authz.go b/controller/channel_authz.go
+index 9548e5ff3837361cb7c8d1d92442cee351e51e4c..b8d7facffed51a984df5887c390f8bd1ae1ca8f4 100644
+--- a/controller/channel_authz.go
++++ b/controller/channel_authz.go
+@@ -3,6 +3,9 @@ package controller
+ import "github.com/QuantumNous/new-api/model"
+ 
+ func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, requestData map[string]any) bool {
++	if channel.GPTIdentityCode != "" {
++		return true
++	}
+ 	if _, ok := requestData["type"]; ok && channel.Type != origin.Type {
+ 		return true
+ 	}
+@@ -61,6 +64,7 @@ func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, re
+ // channelHasSensitiveChanges with a precise old-vs-new comparison; this set is
+ // used to exclude them from the fail-closed scan for unknown fields.
+ var channelSensitiveFields = map[string]struct{}{
++	"gpt_identity_code":   {},
+ 	"type":                {},
+ 	"key":                 {},
+ 	"base_url":            {},
+diff --git a/controller/channel_gpt_identity.go b/controller/channel_gpt_identity.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0fd712f9f954389d3418f8928164304cfcdb4615
+--- /dev/null
++++ b/controller/channel_gpt_identity.go
+@@ -0,0 +1,138 @@
++package controller
++
++import (
++	"encoding/json"
++	"strings"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/model"
++	"github.com/QuantumNous/new-api/pkg/gptidentity"
++	"github.com/QuantumNous/new-api/relaykit/dto"
++)
++
++// 身份开关沿用渠道设置。密文只在服务器内流转，响应中只保留是否已配置。
++func projectGPTIdentity(ch *model.Channel, copying bool) {
++	if ch.Setting == nil || !strings.Contains(*ch.Setting, "gpt_identity_") {
++		return
++	}
++	var fields map[string]json.RawMessage
++	if common.UnmarshalJsonStr(*ch.Setting, &fields) != nil {
++		ch.Setting = nil
++		return
++	}
++	_, configured := fields["gpt_identity_sealed"]
++	delete(fields, "gpt_identity_sealed")
++	delete(fields, "gpt_identity_configured")
++	if copying {
++		// 新副本在站长另行配置前不得分到原渠道的业务流量。
++		if configured || string(fields["gpt_identity_enabled"]) == "true" {
++			ch.Status = common.ChannelStatusManuallyDisabled
++		}
++		delete(fields, "gpt_identity_enabled")
++	} else if configured {
++		fields["gpt_identity_configured"] = json.RawMessage("true")
++	}
++	ch.Setting = nil
++	if data, err := common.Marshal(fields); err == nil {
++		ch.Setting = new(string(data))
++	}
++}
++
++// 只接受单独提交的接入串。老客户端或路由编辑省略开关时保留原配置。
++func configureGPTIdentity(ch, old *model.Channel, code string, batch bool) error {
++	code = strings.TrimSpace(code)
++	kind := ch.Type
++	base := ch.BaseURL
++	previous := dto.ChannelSettings{}
++	if old != nil {
++		if kind == 0 {
++			kind = old.Type
++		}
++		if base == nil {
++			base = old.BaseURL
++		}
++		if old.Setting != nil && strings.Contains(*old.Setting, "gpt_identity_") {
++			if err := common.UnmarshalJsonStr(*old.Setting, &previous); err != nil {
++				return common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": err.Error()})
++			}
++		}
++	}
++	if ch.Setting == nil && code == "" && (old == nil || !previous.GPTIdentityEnabled || (kind == old.Type && equalStringPtr(base, old.BaseURL))) {
++		return nil
++	}
++	raw := ch.Setting
++	if raw == nil && old != nil {
++		raw = old.Setting
++	}
++	var fields map[string]json.RawMessage
++	if raw != nil && *raw != "" {
++		if err := common.UnmarshalJsonStr(*raw, &fields); err != nil {
++			return common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": err.Error()})
++		}
++	}
++	if fields == nil {
++		fields = make(map[string]json.RawMessage)
++	}
++	// 禁止随普通设置导入密文，也不允许两种大小写的开关同时生效。
++	if ch.Setting != nil {
++		for name := range fields {
++			if strings.HasPrefix(strings.ToLower(name), "gpt_identity_") && name != "gpt_identity_enabled" && name != "gpt_identity_configured" {
++				return common.NewMessage("Invalid identity setup code")
++			}
++		}
++	}
++	enabled := previous.GPTIdentityEnabled && kind == constant.ChannelTypeNewAPI
++	if flag, present := fields["gpt_identity_enabled"]; present {
++		if ch.Setting != nil && common.Unmarshal(flag, &enabled) != nil {
++			return common.NewMessage("Invalid identity setup code")
++		}
++	}
++	if (!enabled && code != "") || (enabled && (kind != constant.ChannelTypeNewAPI || batch)) {
++		return common.NewMessage("Enable anonymous identity on one New API channel at a time")
++	}
++	if !enabled && !previous.GPTIdentityEnabled && fields["gpt_identity_configured"] == nil {
++		return nil
++	}
++	delete(fields, "gpt_identity_configured")
++	delete(fields, "gpt_identity_sealed")
++	delete(fields, "gpt_identity_enabled")
++	if enabled {
++		settings := previous
++		if ch.Setting != nil {
++			settings = ch.GetSetting()
++		}
++		if base == nil {
++			return common.NewMessage("Use HTTPS with certificate verification for anonymous identity")
++		}
++		origin, err := gptidentity.Origin(*base, settings.TLSInsecureSkipVerify, settings.Proxy)
++		if err != nil {
++			return common.NewMessage(err.Error())
++		}
++		if ch.BaseURL != nil {
++			ch.BaseURL = new(origin.String())
++		}
++		sealed := previous.GPTIdentitySealed
++		if code != "" {
++			sealed, err = gptidentity.Seal(code, origin)
++		} else if !previous.GPTIdentityEnabled || sealed == "" {
++			return common.NewMessage("Paste the setup code from this upstream.")
++		} else {
++			_, err = gptidentity.Open(sealed, origin)
++		}
++		if err != nil {
++			return common.NewMessage(err.Error())
++		}
++		fields["gpt_identity_enabled"] = json.RawMessage("true")
++		fields["gpt_identity_sealed"], err = common.Marshal(sealed)
++		if err != nil {
++			return err
++		}
++	}
++	data, err := common.Marshal(fields)
++	if err != nil {
++		return err
++	}
++	ch.Setting = new(string(data))
++	return nil
++}
+diff --git a/pkg/gptidentity/identity.go b/pkg/gptidentity/identity.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ee0acf09aeb522574166f9bff544d3d0b7e9f67
+--- /dev/null
++++ b/pkg/gptidentity/identity.go
+@@ -0,0 +1,127 @@
++// Package gptidentity 处理合作站点接入串和匿名身份，不读取请求正文。
++package gptidentity
++
++import (
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/hkdf"
++	"crypto/sha256"
++	"encoding/base64"
++	"errors"
++	"net/url"
++	"os"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/QuantumNous/new-api/common"
++	"github.com/google/uuid"
++)
++
++const Header = "X-Newapi-Identity"
++
++var (
++	codePattern = regexp.MustCompile("^[a-z0-9][a-z0-9_-]{0,47}[.][0-9a-f]{64}$")
++	errCode     = errors.New("Invalid identity setup code")
++	errStored   = errors.New("Re-enter the identity setup code for this upstream")
++	errSecret   = errors.New("A stable server secret of at least 32 bytes is required for anonymous identity")
++	errOrigin   = errors.New("Use HTTPS with certificate verification for anonymous identity")
++)
++
++// 只接受明确持久化的服务端密钥，避免应用重启或多实例切换后无法解密。
++func deriveKey(purpose string) ([]byte, error) {
++	root := os.Getenv("NEW_API_IDENTITY_SECRET")
++	if root == "" {
++		root = os.Getenv("CRYPTO_SECRET")
++	}
++	if root == "" {
++		root = os.Getenv("SESSION_SECRET")
++	}
++	if len(root) < 32 {
++		return nil, errSecret
++	}
++	return hkdf.Key(sha256.New, []byte(root), nil, "newapi-gpt-identity/"+purpose, 32)
++}
++
++// Origin 把密文绑定到上游地址和路径前缀。明文回环仅供同机直连。
++func Origin(raw string, skipVerify bool, proxy string) (*url.URL, error) {
++	u, err := url.Parse(strings.TrimRight(raw, "/"))
++	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" {
++		return nil, errOrigin
++	}
++	if skipVerify || common.TLSInsecureSkipVerify {
++		return nil, errOrigin
++	}
++	local := (u.Hostname() == "127.0.0.1" || u.Hostname() == "::1") && proxy == ""
++	if u.Scheme != "https" && !(u.Scheme == "http" && local) {
++		return nil, errOrigin
++	}
++	u.Host = strings.ToLower(u.Host)
++	return u, nil
++}
++
++func credentialCipher() (cipher.AEAD, error) {
++	key, err := deriveKey("channel-credential-v1")
++	if err != nil {
++		return nil, err
++	}
++	block, err := aes.NewCipher(key)
++	if err != nil {
++		return nil, err
++	}
++	return cipher.NewGCMWithRandomNonce(block)
++}
++
++// Seal 只在管理员提交新接入串时执行。随机数由标准库生成并写在密文前。
++func Seal(code string, origin *url.URL) (string, error) {
++	if !codePattern.MatchString(code) {
++		return "", errCode
++	}
++	aead, err := credentialCipher()
++	if err != nil {
++		return "", err
++	}
++	ciphertext := aead.Seal(nil, nil, []byte(code), []byte(origin.String()))
++	return base64.RawStdEncoding.EncodeToString(ciphertext), nil
++}
++
++type Credential struct {
++	site string
++	key  []byte
++}
++
++func Open(sealed string, origin *url.URL) (*Credential, error) {
++	aead, err := credentialCipher()
++	if err != nil {
++		return nil, err
++	}
++	ciphertext, err := base64.RawStdEncoding.DecodeString(sealed)
++	if err != nil || len(ciphertext) < aead.Overhead() {
++		return nil, errStored
++	}
++	code, err := aead.Open(nil, nil, ciphertext, []byte(origin.String()))
++	if err != nil || !codePattern.Match(code) {
++		return nil, errStored
++	}
++	site, key, _ := strings.Cut(string(code), ".")
++	return &Credential{site: site, key: []byte(key)}, nil
++}
++
++// Sign 沿用接收端 v1 协议。匿名密钥留在下游，签名密钥只负责本次转发。
++func (cred *Credential) Sign(userID, tokenID int, path string) (string, error) {
++	key, err := deriveKey("anonymous-v1/" + cred.site)
++	if err != nil {
++		return "", err
++	}
++	user := strconv.Itoa(userID)
++	subject := common.GenerateHMACWithKey(key, strings.Join([]string{"user-v1", cred.site, user}, "\n"))
++	token := common.GenerateHMACWithKey(key, strings.Join([]string{"token-v1", cred.site, user, strconv.Itoa(tokenID)}, "\n"))
++	nonce, err := uuid.NewRandom()
++	if err != nil {
++		return "", err
++	}
++	claims := strings.Join([]string{"v1", cred.site, subject, token, strconv.FormatInt(time.Now().Unix(), 10), nonce.String(), path}, ".")
++	signature := common.GenerateHMACWithKey(cred.key, "newapi-gpt-identity\nPOST\n"+claims)
++	return claims + "#" + signature, nil
++}
+diff --git a/relay/channel/api_request.go b/relay/channel/api_request.go
+index 0780e51ec06b5c562a7657fe77808e635b8caabd..bfdd3c4ee13d90bccb8c14df874750c43553a46b 100644
+--- a/relay/channel/api_request.go
++++ b/relay/channel/api_request.go
+@@ -141,6 +141,10 @@ func isHeaderPassthroughRuleKey(key string) bool {
+ 
+ func shouldSkipPassthroughHeader(name string) bool {
+ 	name = strings.TrimSpace(name)
++	// 不允许通配或正则规则转发客户端自报的站点身份。
++	if strings.EqualFold(name, "X-Newapi-Identity") {
++		return true
++	}
+ 	if name == "" {
+ 		return true
+ 	}
+@@ -161,6 +165,9 @@ func applyHeaderOverridePlaceholders(template string, c *gin.Context, apiKey str
+ 		}
+ 
+ 		name := strings.TrimSpace(afterPrefix[:end])
++		if strings.EqualFold(name, "X-Newapi-Identity") {
++			return "", false, nil
++		}
+ 		if name == "" {
+ 			return "", false, fmt.Errorf("client_header placeholder name is empty: %q", template)
+ 		}
+diff --git a/relay/channel/newapi/identity.go b/relay/channel/newapi/identity.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f832f349bd8564551ec9a6d0974d1b974b31b702
+--- /dev/null
++++ b/relay/channel/newapi/identity.go
+@@ -0,0 +1,59 @@
++package newapi
++
++import (
++	"errors"
++	"net/http"
++	"net/url"
++	"strings"
++
++	"github.com/QuantumNous/new-api/constant"
++	"github.com/QuantumNous/new-api/pkg/gptidentity"
++	"github.com/QuantumNous/new-api/relay/channel"
++	relaycommon "github.com/QuantumNous/new-api/relay/common"
++	"github.com/gin-gonic/gin"
++)
++
++var _ channel.RequestSigner = (*Adaptor)(nil)
++
++// SignUpstreamRequest 在渠道覆盖完成后执行。每次尝试只改本次上游请求头。
++func (*Adaptor) SignUpstreamRequest(_ *gin.Context, info *relaycommon.RelayInfo, method string, target *url.URL, header http.Header) error {
++	if info == nil || info.ChannelMeta == nil || info.ChannelType != constant.ChannelTypeNewAPI || !info.ChannelSetting.GPTIdentityEnabled {
++		return nil
++	}
++	for name := range header {
++		if strings.EqualFold(name, gptidentity.Header) {
++			delete(header, name)
++		}
++	}
++	if method != http.MethodPost || info.IsChannelTest || info.IsPlayground || info.UserId <= 0 || info.TokenId <= 0 {
++		return nil
++	}
++	settings := info.ChannelSetting
++	origin, err := gptidentity.Origin(info.ChannelBaseUrl, settings.TLSInsecureSkipVerify, settings.Proxy)
++	if err != nil {
++		return err
++	}
++	if target == nil || target.User != nil || target.Scheme != origin.Scheme ||
++		!strings.EqualFold(target.Host, origin.Host) || !strings.HasPrefix(target.EscapedPath(), origin.EscapedPath()+"/") {
++		return errors.New("身份签名的目标与渠道地址不一致")
++	}
++	path := strings.TrimPrefix(target.EscapedPath(), origin.EscapedPath())
++	switch path {
++	case "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/responses/compact", "/v1/images/generations", "/v1/images/edits":
++	default:
++		return nil
++	}
++	if host := header.Get("Host"); host != "" && !strings.EqualFold(host, origin.Host) {
++		return errors.New("身份签名不允许替换上游主机")
++	}
++	credential, err := gptidentity.Open(settings.GPTIdentitySealed, origin)
++	if err != nil {
++		return err
++	}
++	value, err := credential.Sign(info.UserId, info.TokenId, path)
++	if err != nil {
++		return err
++	}
++	header.Set(gptidentity.Header, value)
++	return nil
++}
+diff --git a/relaykit/dto/channel_settings.go b/relaykit/dto/channel_settings.go
+index bb98a086380a8b2578facf8bc5020ae28f8e478d..fd0528f3c8327c16f6732f45970214abdc8705a5 100644
+--- a/relaykit/dto/channel_settings.go
++++ b/relaykit/dto/channel_settings.go
+@@ -43,6 +43,9 @@ type ChannelSettings struct {
+ 	// RequestPlugins lists the request plugin instances the channel binds,
+ 	// by instance id, in run order.
+ 	RequestPlugins []string `json:"request_plugins,omitempty"`
++	// 仅供 New API 专用渠道发送匿名身份，密文不得返回到管理端。
++	GPTIdentityEnabled bool   `json:"gpt_identity_enabled,omitempty"`
++	GPTIdentitySealed  string `json:"gpt_identity_sealed,omitempty"`
+ }
+ 
+ // BindsTaskPlugin reports whether the channel is bound to the task plugin,
+diff --git a/web/src/features/channels/api.ts b/web/src/features/channels/api.ts
+index 3ddc644b251f8016bc66a652224d38a1c31209f3..69205f76dedb03dc13514e70e113840f3362468e 100644
+--- a/web/src/features/channels/api.ts
++++ b/web/src/features/channels/api.ts
+@@ -51,6 +51,7 @@ import type {
+   SearchChannelsParams,
+   SearchChannelsResponse,
+   TagOperationParams,
++  UpdateChannelRequest,
+ } from './types'
+ 
+ const channelActionConfig = (
+@@ -260,7 +261,7 @@ export async function createChannel(
+  */
+ export async function updateChannel(
+   id: number,
+-  data: Partial<Channel>
++  data: UpdateChannelRequest
+ ): Promise<{ success: boolean; message?: string; data?: Channel }> {
+   const res = await api.put(
+     '/api/channel/',
+diff --git a/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx b/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx
+index 6c74caaf60caa59c6c47503ca59adfbf6e5369de..b56205e0984aaed512d102daa8eaf69ab1bd5359 100644
+--- a/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx
++++ b/web/src/features/channels/components/drawers/channel-mutate-drawer.tsx
+@@ -186,6 +186,8 @@ import {
+   extractMappingSourceModels,
+   hasModelConfigChanged,
+   findMissingModelsInMapping,
++  canReuseGptIdentity,
++  isGptIdentityEnabled,
+   validateModelMappingJson,
+ } from '../../lib'
+ import {
+@@ -320,6 +322,8 @@ const SENSITIVE_FORM_FIELDS = [
+   'type',
+   'base_url',
+   'key',
++  'gpt_identity_enabled',
++  'gpt_identity_code',
+   'openai_organization',
+   'other',
+   'key_mode',
+@@ -749,6 +753,10 @@ export function ChannelMutateDrawer({
+   // Helper computed values
+   const isBatchMode =
+     multiKeyMode === 'batch' || multiKeyMode === 'multi_to_single'
++  const showGptIdentity =
++    canEditSensitive &&
++    currentType === CHANNEL_TYPE_NEW_API &&
++    multiKeyMode !== 'batch'
+   const isChannelDetailLoading = isEditing && isChannelLoading
+   const supportsMultiKeyAddMode =
+     currentType !== 57 && !(currentType === 41 && vertexKeyType === 'api_key')
+@@ -1129,6 +1137,21 @@ export function ChannelMutateDrawer({
+     upstreamUpdateMeta.detectedModels.length -
+     upstreamDetectedModelsPreview.length
+ 
++  // 接入串只用于填写时的站点，切换目标后不沿用草稿。
++  useEffect(() => {
++    if (
++      !showGptIdentity &&
++      canEditSensitive &&
++      form.getValues('gpt_identity_enabled')
++    ) {
++      form.setValue('gpt_identity_enabled', false, { shouldDirty: true })
++    }
++    if (form.getValues('gpt_identity_code')) {
++      form.setValue('gpt_identity_code', '', { shouldDirty: true })
++    }
++    form.clearErrors('gpt_identity_code')
++  }, [canEditSensitive, currentBaseUrl, form, showGptIdentity])
++
+   // Load channel data into form when editing
+   useEffect(() => {
+     if (!open) {
+@@ -1739,6 +1762,21 @@ export function ChannelMutateDrawer({
+         return
+       }
+ 
++      if (
++        canEditSensitive &&
++        isGptIdentityEnabled(data) &&
++        !canReuseGptIdentity(data) &&
++        !data.gpt_identity_code?.trim()
++      ) {
++        form.setError('gpt_identity_code', {
++          type: 'manual',
++          message: t('Paste the setup code from this upstream.'),
++        })
++        setConfigurationSection('connection')
++        setPendingErrorFocus('gpt_identity_code')
++        return
++      }
++
+       if (sensitiveLocked) {
+         const dirtyFields = form.formState.dirtyFields as Partial<
+           Record<keyof ChannelFormValues, unknown>
+@@ -4548,7 +4586,10 @@ export function ChannelMutateDrawer({
+               />
+             )}
+ 
+-            <ChannelAuthSection>
++            <ChannelAuthSection
++              showGptIdentity={showGptIdentity}
++              disabled={isSubmitting}
++            >
+               {!isEditing && (
+                 <FormField
+                   control={form.control}
+diff --git a/web/src/features/channels/components/drawers/sections/channel-auth-section.tsx b/web/src/features/channels/components/drawers/sections/channel-auth-section.tsx
+index 8a193af8e93148ac97f30ac4fe53f94537c1f5e1..d7dbae09896217b16063bc5be72c07fb0c124b45 100644
+--- a/web/src/features/channels/components/drawers/sections/channel-auth-section.tsx
++++ b/web/src/features/channels/components/drawers/sections/channel-auth-section.tsx
+@@ -18,10 +18,29 @@ For commercial licensing, please contact support@quantumnous.com
+ */
+ import { KeyRound } from 'lucide-react'
+ import type { ReactNode } from 'react'
++import { useFormContext } from 'react-hook-form'
+ import { useTranslation } from 'react-i18next'
+ 
++import { PasswordInput } from '@/components/password-input'
++import {
++  FormControl,
++  FormDescription,
++  FormField,
++  FormItem,
++  FormLabel,
++  FormMessage,
++} from '@/components/ui/form'
++import { Switch } from '@/components/ui/switch'
++
++import {
++  canReuseGptIdentity,
++  type ChannelFormValues,
++} from '../../../lib/channel-form'
++
+ type ChannelAuthSectionProps = {
+   children: ReactNode
++  showGptIdentity: boolean
++  disabled: boolean
+ }
+ 
+ export function ChannelAuthSection(props: ChannelAuthSectionProps) {
+@@ -39,6 +58,88 @@ export function ChannelAuthSection(props: ChannelAuthSectionProps) {
+         </h4>
+       </div>
+       {props.children}
++      {props.showGptIdentity && <GptIdentityFields disabled={props.disabled} />}
+     </div>
+   )
+ }
++
++function GptIdentityFields(props: { disabled: boolean }) {
++  const { t } = useTranslation()
++  const form = useFormContext<ChannelFormValues>()
++  const enabled = form.watch('gpt_identity_enabled') === true
++  const canReuse = canReuseGptIdentity(form.getValues())
++  const removingKey =
++    !enabled && Boolean(form.getValues('gpt_identity_saved_url'))
++
++  return (
++    <>
++      <FormField
++        control={form.control}
++        name='gpt_identity_enabled'
++        render={({ field }) => (
++          <FormItem className='flex items-center justify-between gap-4'>
++            <div className='space-y-0.5'>
++              <FormLabel>{t('Send anonymous identity')}</FormLabel>
++              <FormDescription>
++                {removingKey
++                  ? t(
++                      'Saving with this option off removes the saved identity key.'
++                    )
++                  : t(
++                      'Send an anonymous identifier with GPT requests to this upstream.'
++                    )}
++              </FormDescription>
++            </div>
++            <FormControl>
++              <Switch
++                checked={field.value === true}
++                disabled={props.disabled}
++                name={field.name}
++                ref={field.ref}
++                onBlur={field.onBlur}
++                onCheckedChange={(checked) => {
++                  field.onChange(checked)
++                  if (checked) return
++                  form.setValue('gpt_identity_code', '', { shouldDirty: true })
++                  form.clearErrors('gpt_identity_code')
++                }}
++              />
++            </FormControl>
++          </FormItem>
++        )}
++      />
++      {enabled && (
++        <FormField
++          control={form.control}
++          name='gpt_identity_code'
++          render={({ field }) => (
++            <FormItem>
++              <FormLabel required={!canReuse}>
++                {t('Identity setup code')}
++              </FormLabel>
++              <FormControl>
++                <PasswordInput
++                  {...field}
++                  value={field.value ?? ''}
++                  autoComplete='new-password'
++                  spellCheck={false}
++                  disabled={props.disabled}
++                  aria-required={!canReuse}
++                  placeholder={t('Paste the setup code from this upstream.')}
++                />
++              </FormControl>
++              {canReuse && (
++                <FormDescription>
++                  {t(
++                    'Leave blank to keep the current setup, or paste a new code to replace it.'
++                  )}
++                </FormDescription>
++              )}
++              <FormMessage />
++            </FormItem>
++          )}
++        />
++      )}
++    </>
++  )
++}
+diff --git a/web/src/features/channels/hooks/use-channel-mutate-form.ts b/web/src/features/channels/hooks/use-channel-mutate-form.ts
+index e7e2aa0300b6e74f23a060707a2804349ca0275e..6f48c1ff8ec70e058609371366843b23c97c7d7e 100644
+--- a/web/src/features/channels/hooks/use-channel-mutate-form.ts
++++ b/web/src/features/channels/hooks/use-channel-mutate-form.ts
+@@ -36,7 +36,7 @@ import {
+   transformFormDataToUpdatePayload,
+   type ChannelFormValues,
+ } from '../lib'
+-import type { Channel } from '../types'
++import type { Channel, UpdateChannelRequest } from '../types'
+ 
+ type UseChannelMutateFormParams = {
+   currentRow?: Channel | null
+@@ -48,6 +48,7 @@ type UseChannelMutateFormParams = {
+ const SENSITIVE_UPDATE_FIELDS = [
+   'type',
+   'key',
++  'gpt_identity_code',
+   'base_url',
+   'openai_organization',
+   'param_override',
+@@ -55,7 +56,7 @@ const SENSITIVE_UPDATE_FIELDS = [
+   'setting',
+   'settings',
+   'other',
+-] satisfies (keyof Channel)[]
++] satisfies (keyof UpdateChannelRequest)[]
+ 
+ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
+   const { t } = useTranslation()
+diff --git a/web/src/features/channels/lib/channel-form.ts b/web/src/features/channels/lib/channel-form.ts
+index 69ae40871941a1727f96a76359f55727b881a5f5..86772dadd77e6ff403bac78258b83af9229dd2be 100644
+--- a/web/src/features/channels/lib/channel-form.ts
++++ b/web/src/features/channels/lib/channel-form.ts
+@@ -31,7 +31,7 @@ import {
+   MODEL_FETCHABLE_TYPES,
+   OPENAI_FIELD_PASSTHROUGH_TYPES,
+ } from '../constants'
+-import type { Channel } from '../types'
++import type { AddChannelRequest, Channel, UpdateChannelRequest } from '../types'
+ import {
+   CHANNEL_TYPE_ADVANCED_CUSTOM,
+   advancedCustomConfigUsesRelativeUpstreamPath,
+@@ -211,6 +211,9 @@ export const channelFormSchema = z
+     task_extend_plugin_keys: z.array(z.string()).optional(),
+     request_plugins: z.array(z.string()).optional(),
+     key: z.string(),
++    gpt_identity_enabled: z.boolean().optional(),
++    gpt_identity_code: z.string().optional(),
++    gpt_identity_saved_url: z.string().optional(),
+     openai_organization: z.string().optional(),
+     models: z.string().min(1, ERROR_MESSAGES.REQUIRED_MODELS),
+     group: z.array(z.string()).min(1, ERROR_MESSAGES.REQUIRED_GROUP),
+@@ -450,6 +453,9 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
+   task_extend_plugin_keys: [],
+   request_plugins: [],
+   key: '',
++  gpt_identity_enabled: false,
++  gpt_identity_code: '',
++  gpt_identity_saved_url: '',
+   openai_organization: '',
+   models: '',
+   group: ['default'],
+@@ -525,6 +531,8 @@ export function transformChannelToFormDefaults(
+     task_plugin_key: '',
+     task_extend_plugin_keys: [] as string[],
+     request_plugins: [] as string[],
++    gpt_identity_enabled: false,
++    gpt_identity_saved_url: '',
+     force_format: false,
+     thinking_to_content: false,
+     proxy: '',
+@@ -548,6 +556,14 @@ export function transformChannelToFormDefaults(
+       extraSettings = {
+         task_plugin_key: parsed.task_plugin_key || '',
+         task_extend_plugin_keys: readTaskExtendPluginKeys(channel.type, parsed),
++        gpt_identity_enabled:
++          channel.type === CHANNEL_TYPE_NEW_API &&
++          parsed.gpt_identity_enabled === true,
++        gpt_identity_saved_url:
++          channel.type === CHANNEL_TYPE_NEW_API &&
++          parsed.gpt_identity_configured === true
++            ? normalizeBaseUrl(channel.base_url ?? '')
++            : '',
+         request_plugins: Array.isArray(parsed.request_plugins)
+           ? parsed.request_plugins.filter(
+               (id: unknown): id is string => typeof id === 'string'
+@@ -649,6 +665,7 @@ export function transformChannelToFormDefaults(
+     type: channel.type,
+     base_url: channel.base_url || '',
+     key: '', // Never populate key from backend for security
++    gpt_identity_code: '',
+     openai_organization: channel.openai_organization || '',
+     models: channel.models || '',
+     group: parseGroups(channel.group || 'default'),
+@@ -699,6 +716,27 @@ export function transformChannelToFormDefaults(
+   }
+ }
+ 
++export function isGptIdentityEnabled(data: ChannelFormValues): boolean {
++  return (
++    data.type === CHANNEL_TYPE_NEW_API &&
++    data.multi_key_mode !== 'batch' &&
++    data.gpt_identity_enabled === true
++  )
++}
++
++export function canReuseGptIdentity(data: ChannelFormValues): boolean {
++  return (
++    data.type === CHANNEL_TYPE_NEW_API &&
++    Boolean(data.gpt_identity_saved_url) &&
++    data.gpt_identity_saved_url === normalizeBaseUrl(data.base_url)
++  )
++}
++
++function gptIdentityCodeFields(data: ChannelFormValues) {
++  const code = data.gpt_identity_code?.trim()
++  return isGptIdentityEnabled(data) && code ? { gpt_identity_code: code } : {}
++}
++
+ /**
+  * Build the setting JSON string from form extra settings
+  */
+@@ -729,6 +767,10 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
+     system_prompt_override: formData.system_prompt_override || false,
+   }
+ 
++  if (formData.type === CHANNEL_TYPE_NEW_API) {
++    settingObj.gpt_identity_enabled = isGptIdentityEnabled(formData)
++  }
++
+   const protocol = normalizeHttpProtocol(formData.http_protocol)
+   const shards =
+     protocol === HTTP_PROTOCOL_HTTP1
+@@ -937,12 +979,9 @@ function normalizeBaseUrl(value: string | undefined): string {
+ /**
+  * Transform form data to API payload for creating channel
+  */
+-export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
+-  mode: 'single' | 'batch' | 'multi_to_single'
+-  multi_key_mode?: 'random' | 'polling'
+-  batch_add_set_key_prefix_2_name?: boolean
+-  channel: Partial<Channel>
+-} {
++export function transformFormDataToCreatePayload(
++  formData: ChannelFormValues
++): AddChannelRequest {
+   const mode = formData.multi_key_mode || 'single'
+ 
+   const channel: Partial<Channel> = {
+@@ -978,6 +1017,7 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
+ 
+   return {
+     mode,
++    ...gptIdentityCodeFields(formData),
+     multi_key_mode:
+       mode === 'multi_to_single' ? formData.multi_key_type : undefined,
+     batch_add_set_key_prefix_2_name:
+@@ -992,9 +1032,10 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
+ export function transformFormDataToUpdatePayload(
+   formData: ChannelFormValues,
+   channelId: number
+-): Partial<Channel> {
+-  const payload: Partial<Channel> = {
++): UpdateChannelRequest {
++  const payload: UpdateChannelRequest = {
+     id: channelId,
++    ...gptIdentityCodeFields(formData),
+     name: formData.name,
+     type: formData.type,
+     base_url: normalizeBaseUrl(formData.base_url) || null,
+diff --git a/web/src/features/channels/types.ts b/web/src/features/channels/types.ts
+index 82ee508da4068b1311f1758f23a3528bbbd9c13a..4239c9a0f033ac14012fa265f2eddd4eeb888ffe 100644
+--- a/web/src/features/channels/types.ts
++++ b/web/src/features/channels/types.ts
+@@ -119,6 +119,8 @@ export interface ChannelSettings {
+   proxy?: string
+   pass_through_body_enabled?: boolean
+   responses_websocket_enabled?: boolean
++  gpt_identity_enabled?: boolean
++  gpt_identity_configured?: boolean
+   system_prompt?: string
+   system_prompt_override?: boolean
+   http_protocol?: 'auto' | 'http1' | string
+@@ -426,7 +428,12 @@ export interface ChannelFormData {
+ 
+ export interface AddChannelRequest {
+   mode: 'single' | 'batch' | 'multi_to_single'
++  gpt_identity_code?: string
+   multi_key_mode?: 'random' | 'polling'
+   batch_add_set_key_prefix_2_name?: boolean
+   channel: Partial<Channel>
+ }
++
++export type UpdateChannelRequest = Partial<Channel> & {
++  gpt_identity_code?: string
++}
+diff --git a/web/src/i18n/locales/en.json b/web/src/i18n/locales/en.json
+index 896ddc074664de2549048e2866e92b073d593dd9..524624d53c1dec87331f0fb47f68d02613f8842f 100644
+--- a/web/src/i18n/locales/en.json
++++ b/web/src/i18n/locales/en.json
+@@ -209,6 +209,7 @@
+     "A repair task is already running. Please try again later": "A repair task is already running. Please try again later",
+     "A security operation is already in progress.": "A security operation is already in progress.",
+     "A selected model no longer exists. Reload the model list.": "A selected model no longer exists. Reload the model list.",
++    "A stable server secret of at least 32 bytes is required for anonymous identity": "A stable server secret of at least 32 bytes is required for anonymous identity",
+     "A symbol": "A symbol",
+     "A token can select at most {{max}} Auto groups": "A token can select at most {{max}} Auto groups",
+     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "A token that never expires stays valid until you revoke it. Set an expiration date when possible.",
+@@ -2327,6 +2328,7 @@
+     "Enable {{parameter}}": "Enable {{parameter}}",
+     "Enable 2FA": "Enable 2FA",
+     "Enable All": "Enable All",
++    "Enable anonymous identity on one New API channel at a time": "Enable anonymous identity on one New API channel at a time",
+     "Enable check-in feature": "Enable check-in feature",
+     "Enable custom task plugins": "Enable custom task plugins",
+     "Enable Data Dashboard": "Enable Data Dashboard",
+@@ -3297,6 +3299,7 @@
+     "ID card number": "ID card number",
+     "ID is empty": "ID is empty",
+     "ID is empty!": "ID is empty!",
++    "Identity setup code": "Identity setup code",
+     "If an upstream error contains any of these keywords (case insensitive), the channel will be disabled automatically.": "If an upstream error contains any of these keywords (case insensitive), the channel will be disabled automatically.",
+     "If authorization succeeds, the generated JSON will be inserted into the key field. You still need to save the channel to persist it.": "If authorization succeeds, the generated JSON will be inserted into the key field. You still need to save the channel to persist it.",
+     "If connecting to upstream One API or New API relay projects, use OpenAI type instead unless you know what you are doing": "If connecting to upstream One API or New API relay projects, use OpenAI type instead unless you know what you are doing",
+@@ -3447,6 +3450,7 @@
+     "Invalid FAQ format: {{error}}": "Invalid FAQ format: {{error}}",
+     "Invalid Gotify server URL": "Invalid Gotify server URL",
+     "Invalid ID": "Invalid ID",
++    "Invalid identity setup code": "Invalid identity setup code",
+     "Invalid inference server address": "Invalid inference server address",
+     "Invalid input": "Invalid input",
+     "Invalid input {{error}}": "Invalid input {{error}}",
+@@ -3620,6 +3624,7 @@
+     "Learn more": "Learn more",
+     "Learn more:": "Learn more:",
+     "Leave": "Leave",
++    "Leave blank to keep the current setup, or paste a new code to replace it.": "Leave blank to keep the current setup, or paste a new code to replace it.",
+     "Leave blank to keep the existing credential": "Leave blank to keep the existing credential",
+     "Leave blank to keep the existing key": "Leave blank to keep the existing key",
+     "Leave blank unless rotating the secret": "Leave blank unless rotating the secret",
+@@ -4822,6 +4827,7 @@
+     "Paste Connection Info": "Paste Connection Info",
+     "Paste JavaScript source here...": "Paste JavaScript source here...",
+     "Paste the full address from the address bar": "Paste the full address from the address bar",
++    "Paste the setup code from this upstream.": "Paste the setup code from this upstream.",
+     "Path": "Path",
+     "Path not set": "Path not set",
+     "Path Regex (one per line)": "Path Regex (one per line)",
+@@ -5329,6 +5335,7 @@
+     "Raw Quota": "Raw Quota",
+     "Raw response": "Raw response",
+     "Re-enable on success": "Re-enable on success",
++    "Re-enter the identity setup code for this upstream": "Re-enter the identity setup code for this upstream",
+     "Re-login": "Re-login",
+     "Read channels": "Read channels",
+     "Read the plugin code before installing it.": "Read the plugin code before installing it.",
+@@ -5875,6 +5882,7 @@
+     "Saved price": "Saved price",
+     "Saved successfully": "Saved successfully",
+     "Saving permission changes requires security verification": "Saving permission changes requires security verification",
++    "Saving with this option off removes the saved identity key.": "Saving with this option off removes the saved identity key.",
+     "Saving...": "Saving...",
+     "Scan QR Code": "Scan QR Code",
+     "Scan the QR code to follow the official account and reply with “验证码” to receive your verification code.": "Scan the QR code to follow the official account and send the message “验证码” to receive your verification code.",
+@@ -6061,6 +6069,8 @@
+     "Self-Use Mode": "Self-Use Mode",
+     "Send": "Send",
+     "Send a request": "Send a request",
++    "Send an anonymous identifier with GPT requests to this upstream.": "Send an anonymous identifier with GPT requests to this upstream.",
++    "Send anonymous identity": "Send anonymous identity",
+     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat",
+     "Send code": "Send code",
+     "Send reset email": "Send reset email",
+@@ -7374,6 +7384,7 @@
+     "Use exact model names such as gpt-4o, or regex rules prefixed with re: such as re:^gemini-.": "Use exact model names such as gpt-4o, or regex rules prefixed with re: such as re:^gemini-.",
+     "Use expression pricing when a dependent price is non-zero and its base price is zero.": "Use expression pricing when a dependent price is non-zero and its base price is zero.",
+     "Use external tools to extend capabilities": "Use external tools to extend capabilities",
++    "Use HTTPS with certificate verification for anonymous identity": "Use HTTPS with certificate verification for anonymous identity",
+     "Use Mantle for supported Claude models and automatic prompt caching. Keep InvokeModel for older models and Amazon Nova.": "Use Mantle for supported Claude models and automatic prompt caching. Keep InvokeModel for older models and Amazon Nova.",
+     "Use model-level expression": "Use model-level expression",
+     "Use model-level pricing": "Use model-level pricing",
+diff --git a/web/src/i18n/locales/fr.json b/web/src/i18n/locales/fr.json
+index 2af0e2497be79591666a908f7efcd1e849727bad..81a8dc6500533f706c97fb4205d52b2040d8d3e4 100644
+--- a/web/src/i18n/locales/fr.json
++++ b/web/src/i18n/locales/fr.json
+@@ -209,6 +209,7 @@
+     "A repair task is already running. Please try again later": "Une tâche de réparation est déjà en cours. Veuillez réessayer plus tard",
+     "A security operation is already in progress.": "Une opération de sécurité est déjà en cours.",
+     "A selected model no longer exists. Reload the model list.": "Un modèle sélectionné n’existe plus. Rechargez la liste.",
++    "A stable server secret of at least 32 bytes is required for anonymous identity": "Configurez un secret serveur fixe d’au moins 32 octets pour l’identité anonyme.",
+     "A symbol": "Un symbole",
+     "A token can select at most {{max}} Auto groups": "Un jeton peut sélectionner au plus {{max}} groupes Auto",
+     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "Un jeton qui n’expire jamais reste valide jusqu’à sa révocation. Définissez une date d’expiration si possible.",
+@@ -2327,6 +2328,7 @@
+     "Enable {{parameter}}": "Activer {{parameter}}",
+     "Enable 2FA": "Activer 2FA",
+     "Enable All": "Tout activer",
++    "Enable anonymous identity on one New API channel at a time": "Activez l’identité anonyme sur un seul canal New API à la fois.",
+     "Enable check-in feature": "Activer la fonction de connexion",
+     "Enable custom task plugins": "Activer les plugins de tâches personnalisés",
+     "Enable Data Dashboard": "Activer le tableau de bord des données",
+@@ -3297,6 +3299,7 @@
+     "ID card number": "Numéro de carte d'identité",
+     "ID is empty": "L'ID est vide",
+     "ID is empty!": "L’ID est vide !",
++    "Identity setup code": "Code de configuration de l’identité",
+     "If an upstream error contains any of these keywords (case insensitive), the channel will be disabled automatically.": "Si une erreur en amont contient l'un de ces mots-clés (insensible à la casse), le canal sera désactivé automatiquement.",
+     "If authorization succeeds, the generated JSON will be inserted into the key field. You still need to save the channel to persist it.": "Si l'autorisation réussit, le JSON généré sera inséré dans le champ clé. Vous devez encore enregistrer le canal pour le conserver.",
+     "If connecting to upstream One API or New API relay projects, use OpenAI type instead unless you know what you are doing": "Si vous vous connectez à des projets de relais One API ou New API en amont, utilisez le type OpenAI à la place sauf si vous savez ce que vous faites",
+@@ -3447,6 +3450,7 @@
+     "Invalid FAQ format: {{error}}": "Format de la FAQ invalide : {{error}}",
+     "Invalid Gotify server URL": "URL du serveur Gotify invalide",
+     "Invalid ID": "ID invalide",
++    "Invalid identity setup code": "Code de configuration de l’identité non valide.",
+     "Invalid inference server address": "Adresse du serveur d’inférence invalide",
+     "Invalid input": "Saisie invalide",
+     "Invalid input {{error}}": "Saisie invalide {{error}}",
+@@ -3620,6 +3624,7 @@
+     "Learn more": "En savoir plus",
+     "Learn more:": "En savoir plus :",
+     "Leave": "Quitter",
++    "Leave blank to keep the current setup, or paste a new code to replace it.": "Laissez vide pour conserver la configuration ou collez un nouveau code pour la remplacer.",
+     "Leave blank to keep the existing credential": "Laissez vide pour conserver l'identifiant existant",
+     "Leave blank to keep the existing key": "Laisser vide pour conserver la clé existante",
+     "Leave blank unless rotating the secret": "Laissez vide, sauf si vous faites pivoter le secret",
+@@ -4822,6 +4827,7 @@
+     "Paste Connection Info": "Coller les infos de connexion",
+     "Paste JavaScript source here...": "Collez le code JavaScript ici...",
+     "Paste the full address from the address bar": "Collez l’adresse complète de la barre d’adresse",
++    "Paste the setup code from this upstream.": "Collez le code fourni par ce serveur.",
+     "Path": "Chemin",
+     "Path not set": "Chemin non défini",
+     "Path Regex (one per line)": "Regex du chemin (un par ligne)",
+@@ -5329,6 +5335,7 @@
+     "Raw Quota": "Quota brut",
+     "Raw response": "Reponse brute",
+     "Re-enable on success": "Réactiver en cas de succès",
++    "Re-enter the identity setup code for this upstream": "Saisissez à nouveau le code d’identité de ce serveur.",
+     "Re-login": "Se reconnecter",
+     "Read channels": "Lire les canaux",
+     "Read the plugin code before installing it.": "Lisez le code du plugin avant de l’installer.",
+@@ -5875,6 +5882,7 @@
+     "Saved price": "Prix enregistré",
+     "Saved successfully": "Enregistré avec succès",
+     "Saving permission changes requires security verification": "L’enregistrement des modifications d’autorisations nécessite une vérification de sécurité",
++    "Saving with this option off removes the saved identity key.": "Enregistrer avec cette option désactivée supprime la clé d’identité enregistrée.",
+     "Saving...": "Enregistrement en cours...",
+     "Scan QR Code": "Scanner le code QR",
+     "Scan the QR code to follow the official account and reply with “验证码” to receive your verification code.": "Scannez le code QR pour suivre le compte officiel et répondez par « 验证码 » pour recevoir votre code de vérification.",
+@@ -6061,6 +6069,8 @@
+     "Self-Use Mode": "Mode d'utilisation personnelle",
+     "Send": "Envoyer",
+     "Send a request": "Envoyer une requête",
++    "Send an anonymous identifier with GPT requests to this upstream.": "Joindre un identifiant anonyme aux requêtes GPT envoyées à ce fournisseur.",
++    "Send anonymous identity": "Envoyer une identité anonyme",
+     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "Envoyer les complétions de chat vers l'endpoint compatible OpenAI /v1/chat/completions au lieu du /api/chat natif d'Ollama",
+     "Send code": "Envoyer le code",
+     "Send reset email": "Envoyer l'e-mail de réinitialisation",
+@@ -7374,6 +7384,7 @@
+     "Use exact model names such as gpt-4o, or regex rules prefixed with re: such as re:^gemini-.": "Utilisez des noms de modèle exacts comme gpt-4o, ou des règles regex préfixées par re: comme re:^gemini-.",
+     "Use expression pricing when a dependent price is non-zero and its base price is zero.": "Utilisez une expression si un prix dépendant est non nul et son prix de base est nul.",
+     "Use external tools to extend capabilities": "Utiliser des outils externes pour étendre les capacités",
++    "Use HTTPS with certificate verification for anonymous identity": "L’identité anonyme exige une connexion HTTPS avec vérification du certificat.",
+     "Use Mantle for supported Claude models and automatic prompt caching. Keep InvokeModel for older models and Amazon Nova.": "Utilisez Mantle pour les modèles Claude compatibles et la mise en cache automatique des prompts. Conservez InvokeModel pour les anciens modèles et Amazon Nova.",
+     "Use model-level expression": "Utiliser l’expression du modèle",
+     "Use model-level pricing": "Utiliser le tarif du modèle",
+diff --git a/web/src/i18n/locales/ja.json b/web/src/i18n/locales/ja.json
+index 35eda67abca3f57a7868ac9e6fdb6b7fbb4840c1..475f7844698f9b08e6a32e026124581b4c5d12b4 100644
+--- a/web/src/i18n/locales/ja.json
++++ b/web/src/i18n/locales/ja.json
+@@ -209,6 +209,7 @@
+     "A repair task is already running. Please try again later": "修復タスクが既に実行中です。後でもう一度お試しください",
+     "A security operation is already in progress.": "セキュリティ操作を実行中です。",
+     "A selected model no longer exists. Reload the model list.": "選択したモデルは既に削除されています。一覧を再読み込みしてください。",
++    "A stable server secret of at least 32 bytes is required for anonymous identity": "匿名識別にはサーバーに 32 バイト以上の固定シークレットが必要です。",
+     "A symbol": "記号",
+     "A token can select at most {{max}} Auto groups": "1 つのトークンで選択できる Auto グループは最大 {{max}} 個です",
+     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "無期限のトークンは取り消すまで有効です。可能な限り有効期限を設定してください。",
+@@ -2327,6 +2328,7 @@
+     "Enable {{parameter}}": "{{parameter}}を有効化",
+     "Enable 2FA": "2FA を有効にする",
+     "Enable All": "すべて有効にする",
++    "Enable anonymous identity on one New API channel at a time": "匿名識別は New API チャネルごとに有効にしてください。",
+     "Enable check-in feature": "チェックイン機能を有効にする",
+     "Enable custom task plugins": "カスタムタスクプラグインを有効化",
+     "Enable Data Dashboard": "データダッシュボードを有効にする",
+@@ -3297,6 +3299,7 @@
+     "ID card number": "身分証番号",
+     "ID is empty": "ID が空です",
+     "ID is empty!": "ID が空です！",
++    "Identity setup code": "識別用の設定コード",
+     "If an upstream error contains any of these keywords (case insensitive), the channel will be disabled automatically.": "アップストリームエラーにこれらのキーワードのいずれかが含まれている場合 (大文字と小文字を区別しない)、チャネルは自動的に無効になります。",
+     "If authorization succeeds, the generated JSON will be inserted into the key field. You still need to save the channel to persist it.": "認証が成功すると、生成されたJSONがキー欄に挿入されます。保存するにはチャネルを保存してください。",
+     "If connecting to upstream One API or New API relay projects, use OpenAI type instead unless you know what you are doing": "上流の One API または New API リレープロジェクトに接続する場合、知っている場合を除き OpenAI タイプを使用してください",
+@@ -3447,6 +3450,7 @@
+     "Invalid FAQ format: {{error}}": "FAQ の形式が正しくありません：{{error}}",
+     "Invalid Gotify server URL": "Gotify サーバーの URL が無効です",
+     "Invalid ID": "ID が無効です",
++    "Invalid identity setup code": "識別用の設定コードが正しくありません。",
+     "Invalid inference server address": "推論サーバーのアドレスが無効です",
+     "Invalid input": "入力が無効です",
+     "Invalid input {{error}}": "入力が無効です {{error}}",
+@@ -3620,6 +3624,7 @@
+     "Learn more": "詳細はこちら",
+     "Learn more:": "詳細はこちら:",
+     "Leave": "退出",
++    "Leave blank to keep the current setup, or paste a new code to replace it.": "空欄のままにすると現在の設定を保持します。変更するには新しいコードを貼り付けてください。",
+     "Leave blank to keep the existing credential": "既存の認証情報を保持するには、空白のままにしてください",
+     "Leave blank to keep the existing key": "空欄のままにすると既存のキーを保持します",
+     "Leave blank unless rotating the secret": "シークレットをローテーションする場合を除き、空白のままにしてください",
+@@ -4822,6 +4827,7 @@
+     "Paste Connection Info": "接続情報を貼り付け",
+     "Paste JavaScript source here...": "JavaScript ソースを貼り付け...",
+     "Paste the full address from the address bar": "アドレスバーのアドレスをすべて貼り付けてください",
++    "Paste the setup code from this upstream.": "この接続先から受け取った設定コードを貼り付けてください。",
+     "Path": "パス",
+     "Path not set": "パス未設定",
+     "Path Regex (one per line)": "パス正規表現（1行に1つ）",
+@@ -5329,6 +5335,7 @@
+     "Raw Quota": "元のクォータ",
+     "Raw response": "生の応答",
+     "Re-enable on success": "成功時に再有効化",
++    "Re-enter the identity setup code for this upstream": "この接続先の識別用設定コードを再入力してください。",
+     "Re-login": "再ログイン",
+     "Read channels": "チャネルを読み取り",
+     "Read the plugin code before installing it.": "インストール前にプラグインのコードを確認してください。",
+@@ -5875,6 +5882,7 @@
+     "Saved price": "保存済みの価格",
+     "Saved successfully": "保存しました",
+     "Saving permission changes requires security verification": "権限の変更を保存するにはセキュリティ認証が必要です",
++    "Saving with this option off removes the saved identity key.": "オフにして保存すると、保存済みの識別用キーが削除されます。",
+     "Saving...": "保存中...",
+     "Scan QR Code": "QRコードをスキャン",
+     "Scan the QR code to follow the official account and reply with “验证码” to receive your verification code.": "公式アカウントのQRコードを読み取り、「验证码」と返信して認証コードを受け取ってください。",
+@@ -6061,6 +6069,8 @@
+     "Self-Use Mode": "セルフユースモード",
+     "Send": "送信",
+     "Send a request": "リクエストを送信",
++    "Send an anonymous identifier with GPT requests to this upstream.": "この接続先への GPT リクエストに匿名識別子を付けます。",
++    "Send anonymous identity": "匿名識別子を送信",
+     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "チャット補完を Ollama ネイティブの /api/chat ではなく、OpenAI 互換の /v1/chat/completions に送信します",
+     "Send code": "コードを送信",
+     "Send reset email": "リセットメールを送信",
+@@ -7374,6 +7384,7 @@
+     "Use exact model names such as gpt-4o, or regex rules prefixed with re: such as re:^gemini-.": "gpt-4o のような完全一致のモデル名、または re:^gemini- のように re: で始まる正規表現ルールを使えます。",
+     "Use expression pricing when a dependent price is non-zero and its base price is zero.": "基準料金がゼロで関連料金がゼロでない場合は、式による料金設定を使用してください。",
+     "Use external tools to extend capabilities": "外部ツールを利用して機能を拡張",
++    "Use HTTPS with certificate verification for anonymous identity": "匿名識別には証明書検証を有効にした HTTPS 接続が必要です。",
+     "Use Mantle for supported Claude models and automatic prompt caching. Keep InvokeModel for older models and Amazon Nova.": "対応する Claude モデルと自動プロンプトキャッシュには Mantle を使用します。旧モデルと Amazon Nova には InvokeModel を使用してください。",
+     "Use model-level expression": "モデルの式を使用",
+     "Use model-level pricing": "モデルの料金設定を使用",
+diff --git a/web/src/i18n/locales/ru.json b/web/src/i18n/locales/ru.json
+index ee5bd67606494fd18f873f1b330bf0a38d31a2fc..c67c69a6e9208adbe8d15e5bdc218574a2c60969 100644
+--- a/web/src/i18n/locales/ru.json
++++ b/web/src/i18n/locales/ru.json
+@@ -209,6 +209,7 @@
+     "A repair task is already running. Please try again later": "Задача восстановления уже выполняется. Попробуйте позже",
+     "A security operation is already in progress.": "Операция безопасности уже выполняется.",
+     "A selected model no longer exists. Reload the model list.": "Выбранная модель больше не существует. Обновите список моделей.",
++    "A stable server secret of at least 32 bytes is required for anonymous identity": "Для анонимной идентификации нужен постоянный секрет сервера длиной не менее 32 байт.",
+     "A symbol": "Спецсимвол",
+     "A token can select at most {{max}} Auto groups": "Токен может выбрать не более {{max}} групп Auto",
+     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "Бессрочный токен действует, пока вы его не отзовёте. По возможности задайте срок действия.",
+@@ -2327,6 +2328,7 @@
+     "Enable {{parameter}}": "Включить {{parameter}}",
+     "Enable 2FA": "Включить 2FA",
+     "Enable All": "Включить все",
++    "Enable anonymous identity on one New API channel at a time": "Включайте анонимную идентификацию по одному каналу New API.",
+     "Enable check-in feature": "Включить функцию прибытия",
+     "Enable custom task plugins": "Включить пользовательские плагины задач",
+     "Enable Data Dashboard": "Включить панель данных",
+@@ -3297,6 +3299,7 @@
+     "ID card number": "Номер удостоверения личности",
+     "ID is empty": "ID не указан",
+     "ID is empty!": "ID не указан!",
++    "Identity setup code": "Код настройки идентификации",
+     "If an upstream error contains any of these keywords (case insensitive), the channel will be disabled automatically.": "Если ошибка вышестоящего уровня содержит любое из этих ключевых слов (без учета регистра), канал будет автоматически отключен.",
+     "If authorization succeeds, the generated JSON will be inserted into the key field. You still need to save the channel to persist it.": "При успешной авторизации сгенерированный JSON будет вставлен в поле ключа. Сохраните канал, чтобы применить изменения.",
+     "If connecting to upstream One API or New API relay projects, use OpenAI type instead unless you know what you are doing": "При подключении к upstream One API или проектам-ретрансляторам New API используйте тип OpenAI, если только вы точно знаете, что делаете",
+@@ -3447,6 +3450,7 @@
+     "Invalid FAQ format: {{error}}": "Неверный формат FAQ: {{error}}",
+     "Invalid Gotify server URL": "Недопустимый адрес сервера Gotify",
+     "Invalid ID": "Недопустимый ID",
++    "Invalid identity setup code": "Неверный код настройки идентификации.",
+     "Invalid inference server address": "Недопустимый адрес сервера вывода",
+     "Invalid input": "Недопустимые входные данные",
+     "Invalid input {{error}}": "Недопустимые входные данные {{error}}",
+@@ -3620,6 +3624,7 @@
+     "Learn more": "Узнать больше",
+     "Learn more:": "Узнать больше:",
+     "Leave": "Выйти",
++    "Leave blank to keep the current setup, or paste a new code to replace it.": "Оставьте поле пустым, чтобы сохранить настройку, или вставьте новый код.",
+     "Leave blank to keep the existing credential": "Оставьте пустым, чтобы сохранить существующие учетные данные",
+     "Leave blank to keep the existing key": "Оставьте пустым, чтобы сохранить существующий ключ",
+     "Leave blank unless rotating the secret": "Оставьте пустым, если не меняете секрет",
+@@ -4822,6 +4827,7 @@
+     "Paste Connection Info": "Вставить данные подключения",
+     "Paste JavaScript source here...": "Вставьте исходный код JavaScript...",
+     "Paste the full address from the address bar": "Вставьте полный адрес из адресной строки",
++    "Paste the setup code from this upstream.": "Вставьте код, выданный этим сервером.",
+     "Path": "Путь",
+     "Path not set": "Путь не задан",
+     "Path Regex (one per line)": "Регулярное выражение пути (по одному на строку)",
+@@ -5329,6 +5335,7 @@
+     "Raw Quota": "Исходная квота",
+     "Raw response": "Исходный ответ",
+     "Re-enable on success": "Повторно включить при успехе",
++    "Re-enter the identity setup code for this upstream": "Снова введите код идентификации для этого сервера.",
+     "Re-login": "Повторный вход",
+     "Read channels": "Чтение каналов",
+     "Read the plugin code before installing it.": "Прочитайте код плагина перед установкой.",
+@@ -5875,6 +5882,7 @@
+     "Saved price": "Сохранённая цена",
+     "Saved successfully": "Сохранено успешно",
+     "Saving permission changes requires security verification": "Для сохранения изменений прав требуется проверка безопасности",
++    "Saving with this option off removes the saved identity key.": "При сохранении с отключённой опцией ключ идентификации будет удалён.",
+     "Saving...": "Сохранение...",
+     "Scan QR Code": "Сканировать QR-код",
+     "Scan the QR code to follow the official account and reply with “验证码” to receive your verification code.": "Отсканируйте QR-код, откройте официальный аккаунт и ответьте «验证码», чтобы получить код подтверждения.",
+@@ -6061,6 +6069,8 @@
+     "Self-Use Mode": "Режим самоиспользования",
+     "Send": "Отправить",
+     "Send a request": "Отправить запрос",
++    "Send an anonymous identifier with GPT requests to this upstream.": "Добавлять анонимный идентификатор к запросам GPT на этот сервер.",
++    "Send anonymous identity": "Отправлять анонимный идентификатор",
+     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "Отправлять chat completions на OpenAI-совместимый /v1/chat/completions вместо нативного /api/chat Ollama",
+     "Send code": "Отправить код",
+     "Send reset email": "Отправить письмо для сброса пароля",
+@@ -7374,6 +7384,7 @@
+     "Use exact model names such as gpt-4o, or regex rules prefixed with re: such as re:^gemini-.": "Используйте точные имена моделей, например gpt-4o, или regex-правила с префиксом re:, например re:^gemini-.",
+     "Use expression pricing when a dependent price is non-zero and its base price is zero.": "Используйте выражение, если зависимая цена ненулевая, а базовая цена равна нулю.",
+     "Use external tools to extend capabilities": "Использовать внешние инструменты для расширения возможностей",
++    "Use HTTPS with certificate verification for anonymous identity": "Для анонимной идентификации требуется HTTPS с проверкой сертификата.",
+     "Use Mantle for supported Claude models and automatic prompt caching. Keep InvokeModel for older models and Amazon Nova.": "Используйте Mantle для поддерживаемых моделей Claude и автоматического кэширования промптов. Для старых моделей и Amazon Nova оставьте InvokeModel.",
+     "Use model-level expression": "Использовать выражение модели",
+     "Use model-level pricing": "Использовать цену модели",
+diff --git a/web/src/i18n/locales/vi.json b/web/src/i18n/locales/vi.json
+index c2b97670c54e57bde7eb9bbe2946c1056b77584c..50abdf49011549ea32b78d75c716c8fe2ae505ad 100644
+--- a/web/src/i18n/locales/vi.json
++++ b/web/src/i18n/locales/vi.json
+@@ -209,6 +209,7 @@
+     "A repair task is already running. Please try again later": "Đã có tác vụ sửa chữa đang chạy. Vui lòng thử lại sau",
+     "A security operation is already in progress.": "Một thao tác bảo mật đang được thực hiện.",
+     "A selected model no longer exists. Reload the model list.": "Một mô hình đã chọn không còn tồn tại. Hãy tải lại danh sách.",
++    "A stable server secret of at least 32 bytes is required for anonymous identity": "Định danh ẩn danh cần khóa máy chủ cố định dài ít nhất 32 byte.",
+     "A symbol": "Một ký hiệu",
+     "A token can select at most {{max}} Auto groups": "Mỗi token chỉ được chọn tối đa {{max}} nhóm Auto",
+     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "Token không hết hạn sẽ còn hiệu lực cho đến khi bạn thu hồi. Nên đặt thời hạn khi có thể.",
+@@ -2327,6 +2328,7 @@
+     "Enable {{parameter}}": "Bật {{parameter}}",
+     "Enable 2FA": "Bật 2FA",
+     "Enable All": "Bật tất cả",
++    "Enable anonymous identity on one New API channel at a time": "Hãy bật định danh ẩn danh cho từng kênh New API.",
+     "Enable check-in feature": "Bật tính năng điểm danh",
+     "Enable custom task plugins": "Bật plugin tác vụ tùy chỉnh",
+     "Enable Data Dashboard": "Kích hoạt Trang tổng quan Dữ liệu",
+@@ -3297,6 +3299,7 @@
+     "ID card number": "Số giấy tờ tùy thân",
+     "ID is empty": "ID trống",
+     "ID is empty!": "ID trống!",
++    "Identity setup code": "Mã thiết lập định danh",
+     "If an upstream error contains any of these keywords (case insensitive), the channel will be disabled automatically.": "Nếu một lỗi thượng nguồn chứa bất kỳ từ khóa nào trong số này (không phân biệt chữ hoa chữ thường), kênh sẽ tự động bị vô hiệu hóa.",
+     "If authorization succeeds, the generated JSON will be inserted into the key field. You still need to save the channel to persist it.": "Nếu ủy quyền thành công, JSON tạo ra sẽ được chèn vào trường khóa. Bạn vẫn cần lưu kênh để áp dụng.",
+     "If connecting to upstream One API or New API relay projects, use OpenAI type instead unless you know what you are doing": "Nếu kết nối với dự án relay One API hoặc New API upstream, hãy sử dụng loại OpenAI thay thế trừ khi bạn biết mình đang làm gì",
+@@ -3447,6 +3450,7 @@
+     "Invalid FAQ format: {{error}}": "Định dạng FAQ không hợp lệ: {{error}}",
+     "Invalid Gotify server URL": "URL máy chủ Gotify không hợp lệ",
+     "Invalid ID": "ID không hợp lệ",
++    "Invalid identity setup code": "Mã thiết lập định danh không hợp lệ.",
+     "Invalid inference server address": "Địa chỉ máy chủ suy luận không hợp lệ",
+     "Invalid input": "Dữ liệu nhập không hợp lệ",
+     "Invalid input {{error}}": "Dữ liệu nhập không hợp lệ {{error}}",
+@@ -3620,6 +3624,7 @@
+     "Learn more": "Tìm hiểu thêm",
+     "Learn more:": "Tìm hiểu thêm:",
+     "Leave": "Rời khỏi",
++    "Leave blank to keep the current setup, or paste a new code to replace it.": "Để trống để giữ cấu hình hiện tại hoặc dán mã mới để thay thế.",
+     "Leave blank to keep the existing credential": "Để trống để giữ thông tin xác thực hiện có",
+     "Leave blank to keep the existing key": "Để trống để giữ khóa hiện có",
+     "Leave blank unless rotating the secret": "Để trống trừ khi xoay vòng bí mật",
+@@ -4822,6 +4827,7 @@
+     "Paste Connection Info": "Dán thông tin kết nối",
+     "Paste JavaScript source here...": "Dán mã nguồn JavaScript tại đây...",
+     "Paste the full address from the address bar": "Hãy dán đầy đủ địa chỉ từ thanh địa chỉ",
++    "Paste the setup code from this upstream.": "Dán mã do máy chủ này cung cấp.",
+     "Path": "Đường dẫn",
+     "Path not set": "Chưa đặt đường dẫn",
+     "Path Regex (one per line)": "Regex đường dẫn (mỗi dòng một mục)",
+@@ -5329,6 +5335,7 @@
+     "Raw Quota": "Hạn mức gốc",
+     "Raw response": "Phản hồi thô",
+     "Re-enable on success": "Kích hoạt lại khi thành công",
++    "Re-enter the identity setup code for this upstream": "Nhập lại mã thiết lập định danh của máy chủ này.",
+     "Re-login": "Đăng nhập lại",
+     "Read channels": "Đọc kênh",
+     "Read the plugin code before installing it.": "Hãy đọc mã plugin trước khi cài đặt.",
+@@ -5875,6 +5882,7 @@
+     "Saved price": "Giá đã lưu",
+     "Saved successfully": "Lưu thành công",
+     "Saving permission changes requires security verification": "Lưu thay đổi quyền cần xác minh bảo mật",
++    "Saving with this option off removes the saved identity key.": "Tắt tùy chọn này rồi lưu sẽ xóa khóa định danh đã lưu.",
+     "Saving...": "Đang lưu...",
+     "Scan QR Code": "Quét mã QR",
+     "Scan the QR code to follow the official account and reply with “验证码” to receive your verification code.": "Quét mã QR để theo dõi tài khoản chính thức, trả lời « 验证码 » để nhận mã xác minh.",
+@@ -6061,6 +6069,8 @@
+     "Self-Use Mode": "Chế độ tự sử dụng",
+     "Send": "Gửi",
+     "Send a request": "Gửi yêu cầu",
++    "Send an anonymous identifier with GPT requests to this upstream.": "Đính kèm mã ẩn danh vào yêu cầu GPT gửi đến máy chủ này.",
++    "Send anonymous identity": "Gửi định danh ẩn danh",
+     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "Gửi yêu cầu chat completions tới /v1/chat/completions tương thích OpenAI thay vì /api/chat gốc của Ollama",
+     "Send code": "Gửi mã",
+     "Send reset email": "Gửi email đặt lại",
+@@ -7374,6 +7384,7 @@
+     "Use exact model names such as gpt-4o, or regex rules prefixed with re: such as re:^gemini-.": "Dùng tên model chính xác như gpt-4o, hoặc quy tắc regex có tiền tố re: như re:^gemini-.",
+     "Use expression pricing when a dependent price is non-zero and its base price is zero.": "Dùng biểu thức khi giá phụ thuộc khác không nhưng giá cơ sở bằng không.",
+     "Use external tools to extend capabilities": "Sử dụng công cụ ngoài để mở rộng khả năng",
++    "Use HTTPS with certificate verification for anonymous identity": "Định danh ẩn danh yêu cầu HTTPS có xác minh chứng chỉ.",
+     "Use Mantle for supported Claude models and automatic prompt caching. Keep InvokeModel for older models and Amazon Nova.": "Dùng Mantle cho các mô hình Claude được hỗ trợ và tự động lưu bộ nhớ đệm prompt. Tiếp tục dùng InvokeModel cho các mô hình cũ và Amazon Nova.",
+     "Use model-level expression": "Dùng biểu thức của mô hình",
+     "Use model-level pricing": "Dùng giá của mô hình",
+diff --git a/web/src/i18n/locales/zh-TW.json b/web/src/i18n/locales/zh-TW.json
+index e53718d6d004c0d4f985661f46cbd3325ce9e048..c05eb697f8ba01eb1c392c87775e252e8cd3e261 100644
+--- a/web/src/i18n/locales/zh-TW.json
++++ b/web/src/i18n/locales/zh-TW.json
+@@ -209,6 +209,7 @@
+     "A repair task is already running. Please try again later": "已經有一個修復任務在執行中，請稍後再試",
+     "A security operation is already in progress.": "已有安全操作正在進行。",
+     "A selected model no longer exists. Reload the model list.": "所選模型已不存在，請重新載入模型清單。",
++    "A stable server secret of at least 32 bytes is required for anonymous identity": "請在伺服器設定至少 32 位元組的固定金鑰 NEW_API_IDENTITY_SECRET。",
+     "A symbol": "包含符號",
+     "A token can select at most {{max}} Auto groups": "每個令牌最多可選擇 {{max}} 個 Auto 分組",
+     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "永不過期的令牌在撤銷前一直有效，建議設定過期時間。",
+@@ -2327,6 +2328,7 @@
+     "Enable {{parameter}}": "啟用 {{parameter}}",
+     "Enable 2FA": "啟用 2FA",
+     "Enable All": "啟用全部",
++    "Enable anonymous identity on one New API channel at a time": "請在單一 New API 渠道開啟匿名身分。",
+     "Enable check-in feature": "啟用簽到功能",
+     "Enable custom task plugins": "啟用自訂任務外掛",
+     "Enable Data Dashboard": "啟用數據儀表板",
+@@ -3297,6 +3299,7 @@
+     "ID card number": "身分證號碼",
+     "ID is empty": "ID 為空",
+     "ID is empty!": "ID 為空！",
++    "Identity setup code": "身分設定碼",
+     "If an upstream error contains any of these keywords (case insensitive), the channel will be disabled automatically.": "如果上游錯誤包含以下任何關鍵詞（不區分大小寫），渠道將自動停用。",
+     "If authorization succeeds, the generated JSON will be inserted into the key field. You still need to save the channel to persist it.": "授權成功後，生成的 JSON 將插入金鑰欄位。您仍需儲存渠道以持久化。",
+     "If connecting to upstream One API or New API relay projects, use OpenAI type instead unless you know what you are doing": "如果連接上游 One API 或 New API 中繼項目，除非您知道自己在做什麼，否則請使用 OpenAI 類型",
+@@ -3447,6 +3450,7 @@
+     "Invalid FAQ format: {{error}}": "FAQ 資訊格式錯誤：{{error}}",
+     "Invalid Gotify server URL": "無效的 Gotify 伺服器位址",
+     "Invalid ID": "無效的 ID",
++    "Invalid identity setup code": "身分設定碼格式不正確。",
+     "Invalid inference server address": "推論服務位址無效",
+     "Invalid input": "輸入不合法",
+     "Invalid input {{error}}": "輸入不合法 {{error}}",
+@@ -3620,6 +3624,7 @@
+     "Learn more": "了解更多",
+     "Learn more:": "了解更多：",
+     "Leave": "離開",
++    "Leave blank to keep the current setup, or paste a new code to replace it.": "留空以保留目前設定，或貼上新設定碼以取代。",
+     "Leave blank to keep the existing credential": "留空以保留現有憑證",
+     "Leave blank to keep the existing key": "留空以保留現有金鑰",
+     "Leave blank unless rotating the secret": "除非正在輪換金鑰，否則留空",
+@@ -4822,6 +4827,7 @@
+     "Paste Connection Info": "貼上連線資訊",
+     "Paste JavaScript source here...": "在此粘贴 JavaScript 原始碼...",
+     "Paste the full address from the address bar": "請貼上網址列中的完整網址",
++    "Paste the setup code from this upstream.": "貼上此上游提供的設定碼。",
+     "Path": "路徑",
+     "Path not set": "未設定路徑",
+     "Path Regex (one per line)": "路徑正則（每行一個）",
+@@ -5329,6 +5335,7 @@
+     "Raw Quota": "原生額度",
+     "Raw response": "原始回覆",
+     "Re-enable on success": "成功後重新啟用",
++    "Re-enter the identity setup code for this upstream": "請重新輸入此上游的身分設定碼。",
+     "Re-login": "重新登入",
+     "Read channels": "讀取渠道",
+     "Read the plugin code before installing it.": "安裝前請先查看外掛程式碼。",
+@@ -5875,6 +5882,7 @@
+     "Saved price": "已儲存價格",
+     "Saved successfully": "儲存成功",
+     "Saving permission changes requires security verification": "修改權限後儲存需要安全驗證",
++    "Saving with this option off removes the saved identity key.": "關閉並儲存後將刪除已儲存的身分金鑰。",
+     "Saving...": "正在儲存...",
+     "Scan QR Code": "掃描二維碼",
+     "Scan the QR code to follow the official account and reply with “验证码” to receive your verification code.": "掃描二維碼關注官方賬號，回覆「驗證碼」以接收您的驗證碼。",
+@@ -6061,6 +6069,8 @@
+     "Self-Use Mode": "自用模式",
+     "Send": "發送",
+     "Send a request": "發送請求",
++    "Send an anonymous identifier with GPT requests to this upstream.": "向此上游傳送 GPT 請求時附上匿名識別碼。",
++    "Send anonymous identity": "傳送匿名身分",
+     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "將對話補全請求傳送至 OpenAI 相容的 /v1/chat/completions，而不是 Ollama 原生的 /api/chat",
+     "Send code": "發送驗證碼",
+     "Send reset email": "發送重設郵件",
+@@ -7374,6 +7384,7 @@
+     "Use exact model names such as gpt-4o, or regex rules prefixed with re: such as re:^gemini-.": "可以填寫 gpt-4o 這類精確模型名，也可以填寫 re:^gemini- 這類以 re: 開頭的正則規則。",
+     "Use expression pricing when a dependent price is non-zero and its base price is zero.": "基礎價格為零而關聯價格非零時，請使用運算式定價。",
+     "Use external tools to extend capabilities": "透過外部工具擴展能力",
++    "Use HTTPS with certificate verification for anonymous identity": "傳送匿名身分需使用 HTTPS 上游並啟用憑證驗證。",
+     "Use Mantle for supported Claude models and automatic prompt caching. Keep InvokeModel for older models and Amazon Nova.": "支援的 Claude 模型及自動提示快取可使用 Mantle。舊模型和 Amazon Nova 請繼續使用 InvokeModel。",
+     "Use model-level expression": "沿用模型層級運算式",
+     "Use model-level pricing": "使用模型層級價格",
+diff --git a/web/src/i18n/locales/zh.json b/web/src/i18n/locales/zh.json
+index e9923ca841df26ebb4feba87bda3709a3ba3b1d3..9798e250dc3cee62e5f5d6d720d5b6f1b736bd2d 100644
+--- a/web/src/i18n/locales/zh.json
++++ b/web/src/i18n/locales/zh.json
+@@ -209,6 +209,7 @@
+     "A repair task is already running. Please try again later": "已经有一个修复任务在运行中，请稍后再试",
+     "A security operation is already in progress.": "已有安全操作正在进行。",
+     "A selected model no longer exists. Reload the model list.": "所选模型已不存在，请重新加载模型列表。",
++    "A stable server secret of at least 32 bytes is required for anonymous identity": "请在服务端配置至少 32 字节的固定密钥 NEW_API_IDENTITY_SECRET。",
+     "A symbol": "包含符号",
+     "A token can select at most {{max}} Auto groups": "每个令牌最多可选择 {{max}} 个 Auto 分组",
+     "A token that never expires stays valid until you revoke it. Set an expiration date when possible.": "永不过期的令牌在撤销前一直有效，建议设置过期时间。",
+@@ -2327,6 +2328,7 @@
+     "Enable {{parameter}}": "启用 {{parameter}}",
+     "Enable 2FA": "启用 2FA",
+     "Enable All": "启用全部",
++    "Enable anonymous identity on one New API channel at a time": "请在单条 New API 渠道中开启匿名身份。",
+     "Enable check-in feature": "启用签到功能",
+     "Enable custom task plugins": "启用自定义任务插件",
+     "Enable Data Dashboard": "启用数据仪表板",
+@@ -3297,6 +3299,7 @@
+     "ID card number": "身份证号",
+     "ID is empty": "ID 为空",
+     "ID is empty!": "ID 为空！",
++    "Identity setup code": "身份接入串",
+     "If an upstream error contains any of these keywords (case insensitive), the channel will be disabled automatically.": "如果上游错误包含以下任何关键字（不区分大小写），渠道将自动禁用。",
+     "If authorization succeeds, the generated JSON will be inserted into the key field. You still need to save the channel to persist it.": "授权成功后，生成的 JSON 将插入密钥字段。您仍需保存渠道以持久化。",
+     "If connecting to upstream One API or New API relay projects, use OpenAI type instead unless you know what you are doing": "如果连接上游 One API 或 New API 中继项目，除非您知道自己在做什么，否则请使用 OpenAI 类型",
+@@ -3447,6 +3450,7 @@
+     "Invalid FAQ format: {{error}}": "FAQ信息格式错误：{{error}}",
+     "Invalid Gotify server URL": "无效的 Gotify 服务器地址",
+     "Invalid ID": "无效的 ID",
++    "Invalid identity setup code": "身份接入串格式不正确。",
+     "Invalid inference server address": "推理服务地址无效",
+     "Invalid input": "输入不合法",
+     "Invalid input {{error}}": "输入不合法 {{error}}",
+@@ -3620,6 +3624,7 @@
+     "Learn more": "了解更多",
+     "Learn more:": "了解更多：",
+     "Leave": "离开",
++    "Leave blank to keep the current setup, or paste a new code to replace it.": "留空保留当前配置，粘贴新接入串即可替换。",
+     "Leave blank to keep the existing credential": "留空以保留现有凭证",
+     "Leave blank to keep the existing key": "留空以保留现有密钥",
+     "Leave blank unless rotating the secret": "除非正在轮换密钥，否则留空",
+@@ -4822,6 +4827,7 @@
+     "Paste Connection Info": "粘贴连接信息",
+     "Paste JavaScript source here...": "在此粘贴 JavaScript 源码...",
+     "Paste the full address from the address bar": "请粘贴地址栏中的完整地址",
++    "Paste the setup code from this upstream.": "粘贴此上游提供的接入串。",
+     "Path": "路径",
+     "Path not set": "未设置路径",
+     "Path Regex (one per line)": "路径正则（每行一个）",
+@@ -5329,6 +5335,7 @@
+     "Raw Quota": "原生额度",
+     "Raw response": "原始回复",
+     "Re-enable on success": "成功后重新启用",
++    "Re-enter the identity setup code for this upstream": "请重新填写此上游的身份接入串。",
+     "Re-login": "重新登录",
+     "Read channels": "读取渠道",
+     "Read the plugin code before installing it.": "安装前请先查看插件代码。",
+@@ -5875,6 +5882,7 @@
+     "Saved price": "已保存价格",
+     "Saved successfully": "保存成功",
+     "Saving permission changes requires security verification": "修改权限后保存需要安全验证",
++    "Saving with this option off removes the saved identity key.": "关闭并保存后将删除已保存的身份密钥。",
+     "Saving...": "正在保存...",
+     "Scan QR Code": "扫描二维码",
+     "Scan the QR code to follow the official account and reply with “验证码” to receive your verification code.": "扫描二维码关注官方账号，回复“验证码”以接收您的验证码。",
+@@ -6061,6 +6069,8 @@
+     "Self-Use Mode": "自用模式",
+     "Send": "发送",
+     "Send a request": "发送请求",
++    "Send an anonymous identifier with GPT requests to this upstream.": "向此上游发送 GPT 请求时附带匿名标识。",
++    "Send anonymous identity": "发送匿名身份",
+     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "将对话补全请求发送至 OpenAI 兼容的 /v1/chat/completions，而不是 Ollama 原生的 /api/chat",
+     "Send code": "发送验证码",
+     "Send reset email": "发送重置邮件",
+@@ -7374,6 +7384,7 @@
+     "Use exact model names such as gpt-4o, or regex rules prefixed with re: such as re:^gemini-.": "可以填写 gpt-4o 这类精确模型名，也可以填写 re:^gemini- 这类以 re: 开头的正则规则。",
+     "Use expression pricing when a dependent price is non-zero and its base price is zero.": "基础价格为零而关联价格非零时，请使用表达式定价。",
+     "Use external tools to extend capabilities": "通过外部工具扩展能力",
++    "Use HTTPS with certificate verification for anonymous identity": "发送匿名身份需要使用 HTTPS 上游并启用证书校验。",
+     "Use Mantle for supported Claude models and automatic prompt caching. Keep InvokeModel for older models and Amazon Nova.": "支持的 Claude 模型及自动提示缓存可使用 Mantle。旧模型和 Amazon Nova 请继续使用 InvokeModel。",
+     "Use model-level expression": "沿用模型级表达式",
+     "Use model-level pricing": "使用模型级价格",
