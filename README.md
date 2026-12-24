@@ -1,8 +1,8 @@
 # New API 渠道匿名身份
 
-**[下载下游安装包](https://github.com/QuanhuZeYu/newapi-gpt-identity/releases/download/v2.0.0/newapi-gpt-identity-downstream-v2.0.0.zip)** · [Agent 安装与回退](INSTALL.md) · [上游接收端](UPSTREAM.md)
+**[Agent 安装与回退](INSTALL.md)** · [上游接收端](UPSTREAM.md)
 
-1. 把 ZIP 发给能访问 New API 源码的 Agent，告诉它「按包内 INSTALL.md 安装下游渠道开关」。
+1. 把下游 ZIP 或本仓库交给能访问 New API 源码的 Agent，告诉它「按 INSTALL.md 安装下游渠道开关」。
 2. 在 **渠道 → 编辑 → 连接与模型 → 身份验证** 打开 **发送匿名身份**，粘贴上游提供的接入串，保存。
 
 ![渠道里的匿名身份开关](channel-ui.png)
