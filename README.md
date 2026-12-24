@@ -1,8 +1,8 @@
 # New API 渠道匿名身份
 
-**[Agent 安装与回退](INSTALL.md)** · [上游接收端](UPSTREAM.md)
+**[下载下游补丁包 v2.0.0](https://github.com/QuanhuZeYu/newapi-gpt-identity/releases/download/v2.0.0/newapi-gpt-identity-downstream-v2.0.0.zip)** · [SHA-256](https://github.com/QuanhuZeYu/newapi-gpt-identity/releases/download/v2.0.0/newapi-gpt-identity-downstream-v2.0.0.zip.sha256) · [安装与回退](INSTALL.md) · [上游接收端](UPSTREAM.md)
 
-1. 把下游 ZIP 或本仓库交给能访问 New API 源码的 Agent，告诉它「按 INSTALL.md 安装下游渠道开关」。
+1. 把 ZIP 交给能访问 New API 源码的 Agent，告诉它「按 INSTALL.md 安装下游渠道开关」。
 2. 在 **渠道 → 编辑 → 连接与模型 → 身份验证** 打开 **发送匿名身份**，粘贴上游提供的接入串，保存。
 
 ![渠道里的匿名身份开关](channel-ui.png)
@@ -19,7 +19,9 @@ API Key 负责授权和计费。接入串由站点代号和独立签名密钥组
 <details>
 <summary>怎么验收？旧版如何迁移？</summary>
 
-用普通令牌发一次 Chat 或 Responses 请求，请上游超管在用量详情确认匿名用户和令牌。内置测试只看连通性。旧版请先解除该渠道的身份插件绑定，迁移后匿名编号会变化。[保留旧版 v1.1.0](https://github.com/QuanhuZeYu/newapi-gpt-identity/releases/tag/v1.1.0) 供未打补丁的站点使用。
+旧版用户先解除该渠道的身份插件绑定，移除手动设置的 `X-Newapi-Identity` 头规则，再打开原生开关。迁移后匿名编号会变化。
+
+用普通令牌发一次 Chat 或 Responses 请求，请上游超管在用量详情确认匿名用户和令牌。内置测试只看连通性。
 
 </details>
 
